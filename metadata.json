@@ -1,0 +1,11 @@
+{
+  "name": "Remix Remix Fusion — Authentic Indian Food Delivery",
+  "description": "Good Food. Good Mood. Experience authentic Indian flavours—Butter Chicken, Royal Masala Biryani, Tandoori Specials, and Artisan Naans—freshly prepared and delivered straight to your doorstep.",
+  "requestFramePermissions": [
+    "geolocation",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
