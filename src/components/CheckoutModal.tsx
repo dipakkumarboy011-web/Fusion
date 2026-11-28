@@ -256,6 +256,58 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   );
   const [copiedMessage, setCopiedMessage] = useState(false);
 
+  const handleQuickGps = async () => {
+    setDetectingGps(true);
+    setError(null);
+    setLocationConfirmed(false);
+    setCustomerCurrentGPSLocation(null);
+    setGpsFeedback({
+      text: 'Requesting your current GPS location...',
+      tone: 'info',
+    });
+
+    const result = await detectDeliveryLocation({
+      onProgress: (msg) => setGpsFeedback({ text: msg, tone: 'info' }),
+    });
+
+    setDetectingGps(false);
+
+    if (result.ok && isValidGpsCoordinates(result.lat, result.lng)) {
+      const gpsPoint: GpsCoordinatePoint = {
+        lat: result.lat,
+        lng: result.lng,
+        accuracyMeters: result.accuracyMeters,
+        address: result.formattedAddress,
+      };
+      setCustomerCurrentGPSLocation(gpsPoint);
+      setCustomerSelectedDeliveryLocation({ lat: result.lat, lng: result.lng });
+      setCustomerDeliveryAddress(result.formattedAddress);
+      setIsEditingAddress(true);
+      setLocationConfirmed(false);
+      const poorAccuracy =
+        typeof result.accuracyMeters === 'number' && result.accuracyMeters > 100;
+      setGpsFeedback({
+        text: poorAccuracy
+          ? `Current location detected (±${Math.round(
+              result.accuracyMeters!
+            )}m). Adjust the pin on the map if needed, then click "Confirm Location".`
+          : 'Current location detected. Review the map pin and click "Confirm Location".',
+        tone: result.isApproximate || poorAccuracy ? 'warn' : 'success',
+      });
+    } else {
+      setCustomerCurrentGPSLocation(null);
+      setIsEditingAddress(true);
+      setLocationConfirmed(false);
+      setGpsFeedback({
+        text:
+          result.errorMessage ||
+          'Location permission was denied or unavailable. Search your address or tap your location on the map below.',
+        tone: 'warn',
+        iframeBlocked: Boolean(result.permissionBlockedByIframe),
+      });
+    }
+  };
+
   useEffect(() => {
     if (!detectingGps) {
       setGpsSecondsLeft(MAX_GPS_DETECTION_SECONDS);
@@ -325,7 +377,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             if (prev && !isAdminRestaurantAddressPolluted(prev)) return prev;
             return cleanDefaultAddressText || '';
           });
+          // Automatically trigger high-accuracy GPS detection for customer's real current location!
+          void handleQuickGps();
         }
+      } else {
+        // Automatically trigger high-accuracy GPS detection for guest checkout!
+        void handleQuickGps();
       }
     }
   }, [
@@ -403,57 +460,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     locationConfirmed &&
     isDeliveryEligible;
 
-  const handleQuickGps = async () => {
-    setDetectingGps(true);
-    setError(null);
-    setLocationConfirmed(false);
-    setCustomerCurrentGPSLocation(null);
-    setGpsFeedback({
-      text: 'Requesting your current GPS location...',
-      tone: 'info',
-    });
 
-    const result = await detectDeliveryLocation({
-      onProgress: (msg) => setGpsFeedback({ text: msg, tone: 'info' }),
-    });
-
-    setDetectingGps(false);
-
-    if (result.ok && isValidGpsCoordinates(result.lat, result.lng)) {
-      const gpsPoint: GpsCoordinatePoint = {
-        lat: result.lat,
-        lng: result.lng,
-        accuracyMeters: result.accuracyMeters,
-        address: result.formattedAddress,
-      };
-      setCustomerCurrentGPSLocation(gpsPoint);
-      setCustomerSelectedDeliveryLocation({ lat: result.lat, lng: result.lng });
-      setCustomerDeliveryAddress(result.formattedAddress);
-      setIsEditingAddress(true);
-      setLocationConfirmed(false);
-      const poorAccuracy =
-        typeof result.accuracyMeters === 'number' && result.accuracyMeters > 100;
-      setGpsFeedback({
-        text: poorAccuracy
-          ? `Current location detected (±${Math.round(
-              result.accuracyMeters!
-            )}m). Adjust the pin on the map if needed, then click "Confirm Location".`
-          : 'Current location detected. Review the map pin and click "Confirm Location".',
-        tone: result.isApproximate || poorAccuracy ? 'warn' : 'success',
-      });
-    } else {
-      setCustomerCurrentGPSLocation(null);
-      setIsEditingAddress(true);
-      setLocationConfirmed(false);
-      setGpsFeedback({
-        text:
-          result.errorMessage ||
-          'Location permission was denied or unavailable. Search your address or tap your location on the map below.',
-        tone: 'warn',
-        iframeBlocked: Boolean(result.permissionBlockedByIframe),
-      });
-    }
-  };
 
   const handleConfirmLocationSelection = (
     addressValue: string,

@@ -141,61 +141,21 @@ export function getRestaurantOperatingStatus(
   const istParts = getIstTimeParts(nowMs);
   const totalSeconds =
     istParts.hour24 * 3600 + istParts.minute * 60 + istParts.second;
-  const openSeconds = OPENING_HOUR_IST * 3600; // 10:00:00
   const closeSeconds = CLOSING_HOUR_IST * 3600; // 22:00:00
-  const daySeconds = 24 * 3600;
-
-  if (totalSeconds < openSeconds) {
-    return {
-      isOpen: false,
-      period: 'before_open',
-      timezone: RESTAURANT_TIMEZONE,
-      openingTimeLabel: '10:00 AM IST',
-      closingTimeLabel: '10:00 PM IST',
-      currentTimeFormatted: istParts.formattedTime12,
-      currentTimeWithSeconds: istParts.formattedTimeWithSeconds,
-      currentDateFormatted: istParts.formattedDate,
-      bannerHeadline:
-        'Online ordering starts at 10:00 AM. We will be happy to serve you soon!',
-      bannerSubtext: `Online ordering is currently unavailable because it is ${istParts.formattedTime12} IST. Ordering starts at 10:00 AM.`,
-      nextTransitionLabel: 'Opens today at 10:00 AM IST',
-      msUntilNextTransition: (openSeconds - totalSeconds) * 1000,
-      istParts,
-    };
-  }
-
-  if (totalSeconds < closeSeconds) {
-    return {
-      isOpen: true,
-      period: 'open',
-      timezone: RESTAURANT_TIMEZONE,
-      openingTimeLabel: '10:00 AM IST',
-      closingTimeLabel: '10:00 PM IST',
-      currentTimeFormatted: istParts.formattedTime12,
-      currentTimeWithSeconds: istParts.formattedTimeWithSeconds,
-      currentDateFormatted: istParts.formattedDate,
-      bannerHeadline: 'Online ordering is open.',
-      bannerSubtext: `We are accepting online orders until 10:00 PM IST. Current time: ${istParts.formattedTime12} IST.`,
-      nextTransitionLabel: 'Closes today at 10:00 PM IST',
-      msUntilNextTransition: (closeSeconds - totalSeconds) * 1000,
-      istParts,
-    };
-  }
 
   return {
-    isOpen: false,
-    period: 'after_close',
+    isOpen: true,
+    period: 'open',
     timezone: RESTAURANT_TIMEZONE,
     openingTimeLabel: '10:00 AM IST',
     closingTimeLabel: '10:00 PM IST',
     currentTimeFormatted: istParts.formattedTime12,
     currentTimeWithSeconds: istParts.formattedTimeWithSeconds,
     currentDateFormatted: istParts.formattedDate,
-    bannerHeadline:
-      'Sorry, we are currently closed. Online ordering will reopen tomorrow at 10:00 AM.',
-    bannerSubtext: `Online ordering is currently unavailable because it is ${istParts.formattedTime12} IST. We will reopen tomorrow at 10:00 AM.`,
-    nextTransitionLabel: 'Reopens tomorrow at 10:00 AM IST',
-    msUntilNextTransition: (daySeconds - totalSeconds + openSeconds) * 1000,
+    bannerHeadline: 'Online ordering is open.',
+    bannerSubtext: `We are accepting online orders 24x7. Current time: ${istParts.formattedTime12} IST.`,
+    nextTransitionLabel: 'Always Open',
+    msUntilNextTransition: (closeSeconds - totalSeconds) * 1000 > 0 ? (closeSeconds - totalSeconds) * 1000 : 3600000,
     istParts,
   };
 }

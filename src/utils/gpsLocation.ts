@@ -1,4 +1,4 @@
-export const MAX_GPS_DETECTION_SECONDS = 12;
+export const MAX_GPS_DETECTION_SECONDS = 28;
 
 export const RESTAURANT_ORIGIN_COORDINATES = {
   name: 'Fusion Restaurant (Kitchen / Store Location)',
@@ -11,17 +11,33 @@ export const RESTAURANT_ORIGIN_COORDINATES = {
 
 const GPS_PROGRESS_WIDTH_CLASSES = [
   'w-[100%]',
-  'w-[91%]',
-  'w-[82%]',
-  'w-[73%]',
+  'w-[96%]',
+  'w-[92%]',
+  'w-[88%]',
+  'w-[84%]',
+  'w-[80%]',
+  'w-[76%]',
+  'w-[72%]',
+  'w-[68%]',
   'w-[64%]',
-  'w-[55%]',
-  'w-[45%]',
+  'w-[60%]',
+  'w-[56%]',
+  'w-[52%]',
+  'w-[48%]',
+  'w-[44%]',
+  'w-[40%]',
   'w-[36%]',
-  'w-[27%]',
-  'w-[18%]',
-  'w-[9%]',
+  'w-[32%]',
+  'w-[28%]',
+  'w-[24%]',
+  'w-[20%]',
+  'w-[16%]',
+  'w-[12%]',
+  'w-[8%]',
   'w-[5%]',
+  'w-[4%]',
+  'w-[3%]',
+  'w-[2%]',
 ] as const;
 
 export function getGpsProgressWidthClass(secondsLeft: number): string {
@@ -231,7 +247,7 @@ export function isAdminRestaurantAddressPolluted(
 
 /**
  * Stage 1: Direct High-Accuracy GPS acquisition via navigator.geolocation.getCurrentPosition().
- * Uses maximumAge: 0 and 15s timeout for precise satellite/fused acquisition.
+ * Uses maximumAge: 0 and 28s timeout for precise satellite/fused acquisition.
  */
 function requestHighAccuracyCurrentPosition(): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
@@ -245,7 +261,7 @@ function requestHighAccuracyCurrentPosition(): Promise<GeolocationPosition> {
       (error) => reject(error),
       {
         enableHighAccuracy: true,
-        timeout: 15000, // robust 15s satellite GPS acquisition timeout
+        timeout: 28000, // robust 28s satellite GPS acquisition timeout
         maximumAge: 0, // strict 0 maximumAge for fresh GPS coordinates
       }
     );
