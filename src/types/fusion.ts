@@ -144,6 +144,8 @@ export interface CustomerUser {
   role: UserRole;
   permissions?: StaffPermissions;
   authProvider: 'google' | 'google_workspace_session' | 'staff_password' | 'owner_password';
+  emailVerified?: boolean;
+  rememberCheckoutDetails?: boolean;
   favouriteDishIds: string[];
   createdAt: string;
   lastActiveAt?: string;
@@ -276,6 +278,45 @@ export interface RetentionCleanupReport {
   deletedAddressesCount: number;
   deletedCustomersCount: number;
   prunedSessionsCount: number;
+  deletedRememberedProfilesCount?: number;
+}
+
+export type CookieConsentStatus = 'unset' | 'accepted' | 'declined';
+
+export interface CookieConsentPreferences {
+  status: CookieConsentStatus;
+  rememberCheckoutDetails: boolean;
+  updatedAt: string;
+  expiresAtMs?: number;
+}
+
+export interface DirectCustomerProfile {
+  name: string;
+  phone: string;
+  email: string;
+  addressText: string;
+  lat?: number;
+  lng?: number;
+  consentToSave: boolean;
+  updatedAt?: string;
+  expiresAtMs?: number;
+}
+
+export interface RememberedCustomerProfileRecord {
+  id: string;
+  ownerType: 'verified_email' | 'visitor';
+  ownerKey: string;
+  fullName: string;
+  mobileNumber: string;
+  email: string;
+  deliveryAddress: string;
+  lat?: number;
+  lng?: number;
+  rememberDetails: boolean;
+  verifiedEmail?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  expiresAtMs: number;
 }
 
 export interface FusionSettings {

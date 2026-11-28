@@ -5,7 +5,12 @@ import {
   AlertCircle,
   CheckCircle2,
 } from 'lucide-react';
-import type { CustomerUser, OrderRecord, SavedAddress } from '../types/fusion.ts';
+import type {
+  CustomerUser,
+  OrderRecord,
+  RememberedCustomerProfileRecord,
+  SavedAddress,
+} from '../types/fusion.ts';
 import {
   signInWithFirebaseGoogle,
   syncUserProfileToFirestore,
@@ -24,6 +29,7 @@ interface AuthModalProps {
     token?: string;
     addresses: SavedAddress[];
     orders: OrderRecord[];
+    rememberedProfile?: RememberedCustomerProfileRecord | null;
     firebaseUid?: string;
   }) => void;
 }
@@ -54,6 +60,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     avatar?: string;
     authProvider?: 'google' | 'google_workspace_session';
     firebaseUid?: string;
+    firebaseIdToken?: string;
   }) => {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -76,6 +83,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       token: data.token,
       addresses: data.addresses || [],
       orders: data.orders || [],
+      rememberedProfile: data.rememberedProfile || null,
       firebaseUid: payload.firebaseUid,
     });
     onClose();
@@ -91,6 +99,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     try {
       const fbUser = await signInWithFirebaseGoogle();
       if (fbUser.email) {
+        const firebaseIdToken = await fbUser.getIdToken().catch(() => '');
         await syncUserProfileToFirestore(fbUser).catch(() => {});
         await completeBackendSessionSignIn({
           email: fbUser.email,
@@ -98,6 +107,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           avatar: fbUser.photoURL || '',
           authProvider: 'google',
           firebaseUid: fbUser.uid,
+          firebaseIdToken: firebaseIdToken || undefined,
         });
         return;
       }

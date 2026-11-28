@@ -10,6 +10,7 @@ import type {
   Dish,
   FusionSettings,
   OrderRecord,
+  RememberedCustomerProfileRecord,
   Restaurant,
   RetentionCleanupReport,
   SavedAddress,
@@ -38,8 +39,16 @@ export const DATA_RETENTION_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours (3 days)
 export interface SessionRecord {
   token: string;
   userId: string;
+  emailVerified?: boolean;
   createdAt: string;
   expiresAt: number;
+}
+
+export interface VisitorConsentPrefRecord {
+  accepted: boolean;
+  rememberCheckoutDetails: boolean;
+  updatedAt: string;
+  expiresAtMs: number;
 }
 
 export interface OwnerAuthRecord {
@@ -64,6 +73,8 @@ export interface DatabaseSchema {
   staffCredentials: Record<string, StaffCredentialRecord>;
   addresses: SavedAddress[];
   orders: OrderRecord[];
+  rememberedCustomerProfiles?: RememberedCustomerProfileRecord[];
+  visitorConsentPrefs?: Record<string, VisitorConsentPrefRecord>;
   accountingSummaries: AccountingOrderSummary[];
   auditLogs: AuditLogEntry[];
   lastRetentionRun?: RetentionCleanupReport;
@@ -129,6 +140,8 @@ function createInitialDb(): DatabaseSchema {
     staffCredentials: {},
     addresses: [],
     orders: [],
+    rememberedCustomerProfiles: [],
+    visitorConsentPrefs: {},
     accountingSummaries: [],
     auditLogs: [],
     dishes: INITIAL_DISHES,
@@ -256,6 +269,13 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
       updatedAt: addr.updatedAt || addr.createdAt || new Date().toISOString(),
     })),
     orders: parsed.orders || [],
+    rememberedCustomerProfiles: Array.isArray(parsed.rememberedCustomerProfiles)
+      ? parsed.rememberedCustomerProfiles
+      : [],
+    visitorConsentPrefs:
+      parsed.visitorConsentPrefs && typeof parsed.visitorConsentPrefs === 'object'
+        ? parsed.visitorConsentPrefs
+        : {},
     accountingSummaries: (parsed.accountingSummaries || []).slice(-5000),
     auditLogs: (parsed.auditLogs || []).slice(0, 500),
     lastRetentionRun: parsed.lastRetentionRun,
@@ -549,6 +569,35 @@ export function pruneExpiredDataFromDb(
   );
   const prunedSessionsCount = beforeSessions - db.sessions.length;
 
+  if (!Array.isArray(db.rememberedCustomerProfiles)) {
+    db.rememberedCustomerProfiles = [];
+  }
+  const beforeRemembered = db.rememberedCustomerProfiles.length;
+  db.rememberedCustomerProfiles = db.rememberedCustomerProfiles.filter((prof) => {
+    if (typeof prof.expiresAtMs === 'number' && prof.expiresAtMs <= nowMs) {
+      return false;
+    }
+    const ts = prof.updatedAt || prof.createdAt;
+    return !isRecordOlderThanRetention(ts, nowMs);
+  });
+  const deletedRememberedProfilesCount =
+    beforeRemembered - db.rememberedCustomerProfiles.length;
+
+  if (!db.visitorConsentPrefs || typeof db.visitorConsentPrefs !== 'object') {
+    db.visitorConsentPrefs = {};
+  }
+  let prunedConsentPrefsCount = 0;
+  for (const [vid, pref] of Object.entries(db.visitorConsentPrefs)) {
+    if (
+      !pref ||
+      (typeof pref.expiresAtMs === 'number' && pref.expiresAtMs <= nowMs) ||
+      isRecordOlderThanRetention(pref.updatedAt, nowMs)
+    ) {
+      delete db.visitorConsentPrefs[vid];
+      prunedConsentPrefsCount += 1;
+    }
+  }
+
   const report: RetentionCleanupReport = {
     ranAt: archivedIso,
     retentionHours: 72,
@@ -558,6 +607,7 @@ export function pruneExpiredDataFromDb(
     deletedAddressesCount,
     deletedCustomersCount,
     prunedSessionsCount,
+    deletedRememberedProfilesCount,
   };
   db.lastRetentionRun = report;
 
@@ -566,7 +616,9 @@ export function pruneExpiredDataFromDb(
     (deletedOrdersCount > 0 ||
       deletedAddressesCount > 0 ||
       deletedCustomersCount > 0 ||
-      prunedSessionsCount > 0)
+      prunedSessionsCount > 0 ||
+      deletedRememberedProfilesCount > 0 ||
+      prunedConsentPrefsCount > 0)
   ) {
     saveDatabase();
   }
@@ -583,6 +635,7 @@ interface SignedSessionPayload {
   email: string;
   name: string;
   role: UserRole;
+  emailVerified?: boolean;
   epoch: number;
   exp: number;
   jti: string;
@@ -605,13 +658,17 @@ export function bumpUserTokenEpoch(userId: string): number {
   return next;
 }
 
-export function createSignedSessionToken(user: CustomerUser): string {
+export function createSignedSessionToken(
+  user: CustomerUser,
+  emailVerified: boolean = false
+): string {
   const normalized = normalizeEmail(user.email);
   const payload: SignedSessionPayload = {
     uid: user.id,
     email: normalized,
     name: user.name,
     role: 'customer',
+    emailVerified: Boolean(emailVerified),
     epoch: getUserTokenEpoch(user.id),
     exp: Date.now() + SESSION_DURATION_MS,
     jti: crypto.randomBytes(12).toString('hex'),
@@ -673,7 +730,9 @@ export function revokeSessionToken(token: string): void {
   saveDatabase();
 }
 
-export function resolveUserFromSessionToken(token: string): CustomerUser | null {
+export function resolveSessionWithVerification(
+  token: string
+): { user: CustomerUser; emailVerified: boolean } | null {
   if (!token) return null;
 
   const verified = verifySignedSessionToken(token);
@@ -693,7 +752,10 @@ export function resolveUserFromSessionToken(token: string): CustomerUser | null 
 
       existing.role = 'customer';
       existing.permissions = undefined;
-      return existing;
+      return {
+        user: existing,
+        emailVerified: Boolean(verified.emailVerified),
+      };
     }
 
     const hydratedUser: CustomerUser = {
@@ -705,12 +767,16 @@ export function resolveUserFromSessionToken(token: string): CustomerUser | null 
       role: 'customer',
       permissions: undefined,
       authProvider: 'google_workspace_session',
+      emailVerified: Boolean(verified.emailVerified),
       favouriteDishIds: [],
       createdAt: new Date().toISOString(),
       lastActiveAt: new Date().toISOString(),
     };
     db.users.push(hydratedUser);
-    return hydratedUser;
+    return {
+      user: hydratedUser,
+      emailVerified: Boolean(verified.emailVerified),
+    };
   }
 
   // Fallback to persisted session records
@@ -727,7 +793,14 @@ export function resolveUserFromSessionToken(token: string): CustomerUser | null 
 
   const user = db.users.find((u) => u.id === session.userId);
   if (!user || user.disabled) return null;
-  return user;
+  return {
+    user,
+    emailVerified: Boolean(session.emailVerified),
+  };
+}
+
+export function resolveUserFromSessionToken(token: string): CustomerUser | null {
+  return resolveSessionWithVerification(token)?.user || null;
 }
 
 export function isServerlessRuntime(): boolean {

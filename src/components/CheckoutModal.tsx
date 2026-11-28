@@ -17,10 +17,13 @@ import {
 } from 'lucide-react';
 import type {
   CartItem,
+  CookieConsentStatus,
   CustomerUser,
+  DirectCustomerProfile,
   FusionSettings,
   OrderRecord,
   PaymentMethodType,
+  RememberedCustomerProfileRecord,
   SavedAddress,
 } from '../types/fusion.ts';
 import {
@@ -29,6 +32,12 @@ import {
   formatCustomizationSummary,
   generateWhatsAppOrderMessage,
 } from '../utils/ordering.ts';
+import {
+  normalizeComparableAddress,
+  normalizeMobileNumberInput,
+  validateOptionalEmail,
+  validateOptionalMobileNumber,
+} from '../utils/customerMemory.ts';
 import {
   MAX_GPS_DETECTION_SECONDS,
   detectDeliveryLocation,
@@ -44,6 +53,7 @@ import {
 } from './DeliveryEligibilityCard.tsx';
 import { UpiPaymentFlow } from './UpiPaymentFlow.tsx';
 import { GoogleMapLocationPicker } from './GoogleMapLocationPicker.tsx';
+import { CustomerEmailVerifyInline } from './CustomerEmailVerifyInline.tsx';
 import {
   ValidationReminderModal,
   type ValidationReminderState,
@@ -60,16 +70,39 @@ interface CheckoutModalProps {
   visitorToken?: string | null;
   selectedAddress: SavedAddress | null;
   savedAddresses: SavedAddress[];
+  savedProfile?: DirectCustomerProfile;
   defaultCustomerName?: string;
   defaultAddressText?: string;
+  cookieConsentStatus?: CookieConsentStatus;
+  canRememberCheckoutDetails?: boolean;
   isRestaurantOpen?: boolean;
   closedNotice?: string;
   onVisitorIdentityIssued?: (visitorId: string, visitorToken: string) => void;
+  onAcceptCookiesForMemory?: () => Promise<boolean> | boolean;
+  onSaveProfile?: (
+    profile: DirectCustomerProfile,
+    options?: { updateSavedDefaultAddress?: boolean }
+  ) => void;
+  onClearRememberedProfile?: (options?: {
+    stopRemembering?: boolean;
+    clearAddresses?: boolean;
+  }) => Promise<void> | void;
+  onVerifiedCustomerAuth?: (data: {
+    user: CustomerUser;
+    token?: string;
+    addresses: SavedAddress[];
+    orders: OrderRecord[];
+    rememberedProfile?: RememberedCustomerProfileRecord | null;
+    firebaseUid?: string;
+  }) => void;
   onOpenAuth: () => void;
   onOpenAddressModal: () => void;
   onSelectAddress: (addr: SavedAddress) => void;
   onBackToCart: () => void;
-  onOrderCreated: (order: OrderRecord) => void;
+  onOrderCreated: (
+    order: OrderRecord,
+    options?: { updateSavedDefaultAddress?: boolean; rememberDetails?: boolean }
+  ) => void;
 }
 
 export const CheckoutModal: React.FC<CheckoutModalProps> = ({
@@ -83,11 +116,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   visitorToken,
   selectedAddress,
   savedAddresses,
+  savedProfile,
   defaultCustomerName = '',
   defaultAddressText = '',
+  cookieConsentStatus = 'unset',
+  canRememberCheckoutDetails = false,
   isRestaurantOpen = true,
   closedNotice,
   onVisitorIdentityIssued,
+  onAcceptCookiesForMemory,
+  onSaveProfile,
+  onClearRememberedProfile,
+  onVerifiedCustomerAuth,
   onSelectAddress,
   onBackToCart,
   onOrderCreated,
@@ -110,13 +150,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       ? selectedAddress
       : null;
   const cleanDefaultAddressText = isAdminRestaurantAddressPolluted(
-    defaultAddressText
+    savedProfile?.addressText || defaultAddressText,
+    savedProfile?.lat,
+    savedProfile?.lng
   )
     ? ''
-    : defaultAddressText;
+    : savedProfile?.addressText || defaultAddressText;
+
+  const canAutofillNow = Boolean(canRememberCheckoutDetails || user?.emailVerified);
 
   const hasValidInitialLocation = Boolean(
-    validInitialSelectedAddress &&
+    canAutofillNow &&
+      validInitialSelectedAddress &&
       (validInitialSelectedAddress.formattedAddress ||
         validInitialSelectedAddress.streetLocality) &&
       isValidGpsCoordinates(
@@ -129,18 +174,39 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [checkoutStep, setCheckoutStep] = useState<1 | 2 | 3>(1);
 
   const [customerName, setCustomerName] = useState(
-    validInitialSelectedAddress?.recipientName ||
-      user?.name ||
-      defaultCustomerName ||
-      ''
+    canAutofillNow
+      ? savedProfile?.name ||
+          validInitialSelectedAddress?.recipientName ||
+          user?.name ||
+          defaultCustomerName ||
+          ''
+      : ''
+  );
+  const [customerPhone, setCustomerPhone] = useState(
+    canAutofillNow
+      ? savedProfile?.phone ||
+          validInitialSelectedAddress?.phone ||
+          user?.phone ||
+          ''
+      : ''
+  );
+  const [customerEmail, setCustomerEmail] = useState(
+    canAutofillNow ? savedProfile?.email || user?.email || '' : ''
   );
   // Strictly independent customer location states (NEVER mixed with Admin restaurant location)
   const [customerDeliveryAddress, setCustomerDeliveryAddress] = useState(
-    validInitialSelectedAddress?.formattedAddress ||
-      validInitialSelectedAddress?.streetLocality ||
-      cleanDefaultAddressText ||
-      ''
+    canAutofillNow
+      ? validInitialSelectedAddress?.formattedAddress ||
+          validInitialSelectedAddress?.streetLocality ||
+          cleanDefaultAddressText ||
+          ''
+      : ''
   );
+  const [rememberDetails, setRememberDetails] = useState<boolean>(
+    Boolean(canRememberCheckoutDetails)
+  );
+  const [updateSavedDefaultAddress, setUpdateSavedDefaultAddress] =
+    useState<boolean>(false);
   const [paymentMethod, setPaymentMethod] =
     useState<PaymentMethodType>('Cash on Delivery');
   const [specialInstructions, setSpecialInstructions] = useState('');
@@ -206,47 +272,67 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setUpiCreatedOrder(null);
       setError(null);
       setValidationReminder(null);
+      setUpdateSavedDefaultAddress(false);
+      setRememberDetails(Boolean(canRememberCheckoutDetails));
       setClientOrderKey(
         `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
       );
       setGpsFeedback(null);
-      setCustomerName(
-        (prev) =>
-          prev ||
-          validInitialSelectedAddress?.recipientName ||
-          user?.name ||
-          defaultCustomerName ||
-          ''
-      );
 
-      if (hasValidInitialLocation && validInitialSelectedAddress) {
-        const addrStr =
-          validInitialSelectedAddress.formattedAddress ||
-          validInitialSelectedAddress.streetLocality;
-        setCustomerDeliveryAddress((prev) =>
-          prev && !isAdminRestaurantAddressPolluted(prev) ? prev : addrStr
-        );
-        setCustomerSelectedDeliveryLocation(
+      if (canAutofillNow) {
+        setCustomerName(
           (prev) =>
-            prev || {
-              lat: validInitialSelectedAddress.lat,
-              lng: validInitialSelectedAddress.lng,
-            }
+            prev ||
+            savedProfile?.name ||
+            validInitialSelectedAddress?.recipientName ||
+            user?.name ||
+            defaultCustomerName ||
+            ''
         );
-        setLocationConfirmed(true);
-        setIsEditingAddress(false);
-      } else {
-        setCustomerDeliveryAddress((prev) => {
-          if (prev && !isAdminRestaurantAddressPolluted(prev)) return prev;
-          return cleanDefaultAddressText || '';
-        });
+        setCustomerPhone(
+          (prev) =>
+            prev ||
+            savedProfile?.phone ||
+            validInitialSelectedAddress?.phone ||
+            user?.phone ||
+            ''
+        );
+        setCustomerEmail(
+          (prev) => prev || savedProfile?.email || user?.email || ''
+        );
+
+        if (hasValidInitialLocation && validInitialSelectedAddress) {
+          const addrStr =
+            validInitialSelectedAddress.formattedAddress ||
+            validInitialSelectedAddress.streetLocality;
+          setCustomerDeliveryAddress((prev) =>
+            prev && !isAdminRestaurantAddressPolluted(prev) ? prev : addrStr
+          );
+          setCustomerSelectedDeliveryLocation(
+            (prev) =>
+              prev || {
+                lat: validInitialSelectedAddress.lat,
+                lng: validInitialSelectedAddress.lng,
+              }
+          );
+          setLocationConfirmed(true);
+          setIsEditingAddress(false);
+        } else {
+          setCustomerDeliveryAddress((prev) => {
+            if (prev && !isAdminRestaurantAddressPolluted(prev)) return prev;
+            return cleanDefaultAddressText || '';
+          });
+        }
       }
     }
   }, [
     isOpen,
+    canAutofillNow,
+    canRememberCheckoutDetails,
     hasValidInitialLocation,
     validInitialSelectedAddress,
     user,
+    savedProfile,
     defaultCustomerName,
     cleanDefaultAddressText,
   ]);
@@ -261,18 +347,45 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     0
   );
 
+  const phoneCheck = validateOptionalMobileNumber(customerPhone);
+  const emailCheck = validateOptionalEmail(customerEmail);
   const effectiveName = (
     customerName ||
-    validInitialSelectedAddress?.recipientName ||
-    user?.name ||
+    (canAutofillNow
+      ? validInitialSelectedAddress?.recipientName || user?.name
+      : '') ||
     ''
   ).trim();
   const effectivePhone = (
-    validInitialSelectedAddress?.phone ||
-    user?.phone ||
+    phoneCheck.normalized ||
+    (canAutofillNow
+      ? validInitialSelectedAddress?.phone || user?.phone
+      : '') ||
     ''
   ).trim();
+  const effectiveEmail = emailCheck.normalized;
   const effectiveAddress = customerDeliveryAddress.trim();
+
+  const existingSavedDefaultText = canAutofillNow
+    ? validInitialSelectedAddress?.formattedAddress ||
+      validInitialSelectedAddress?.streetLocality ||
+      cleanDefaultAddressText ||
+      ''
+    : '';
+  const hasSavedDefaultAddress = Boolean(existingSavedDefaultText.trim());
+  const isAddressModifiedFromSaved =
+    hasSavedDefaultAddress &&
+    Boolean(effectiveAddress) &&
+    normalizeComparableAddress(effectiveAddress) !==
+      normalizeComparableAddress(existingSavedDefaultText);
+  const hasAnySavedMemory = Boolean(
+    canAutofillNow &&
+      (savedProfile?.name ||
+        savedProfile?.phone ||
+        savedProfile?.email ||
+        savedProfile?.addressText ||
+        hasSavedDefaultAddress)
+  );
 
   const effectiveAdminNumber = settings.whatsappNumber;
 
@@ -355,10 +468,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       text: 'Delivery address confirmed.',
       tone: 'success',
     });
-    if (validInitialSelectedAddress) {
+    const addrChanged =
+      hasSavedDefaultAddress &&
+      Boolean(cleanAddr) &&
+      normalizeComparableAddress(cleanAddr) !==
+        normalizeComparableAddress(existingSavedDefaultText);
+    if (
+      validInitialSelectedAddress &&
+      (!addrChanged || updateSavedDefaultAddress)
+    ) {
       onSelectAddress({
         ...validInitialSelectedAddress,
         recipientName: effectiveName || validInitialSelectedAddress.recipientName,
+        phone: effectivePhone || validInitialSelectedAddress.phone,
         streetLocality: cleanAddr || validInitialSelectedAddress.streetLocality,
         formattedAddress:
           cleanAddr || validInitialSelectedAddress.formattedAddress,
@@ -402,6 +524,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         actionLabel: 'Enter Name',
         onAction: () => focusInputById('checkout-customer-name'),
       });
+      return false;
+    }
+    if (!phoneCheck.valid) {
+      setError(phoneCheck.error || 'Please enter a valid 10-digit mobile number.');
+      setCheckoutStep(1);
+      focusInputById('checkout-customer-phone');
+      return false;
+    }
+    if (!emailCheck.valid) {
+      setError(emailCheck.error || 'Please enter a valid email address.');
+      setCheckoutStep(1);
+      focusInputById('checkout-customer-email');
       return false;
     }
     if (!effectiveAddress || effectiveAddress.length < 3) {
@@ -506,6 +640,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       if (visitorToken) {
         headers['X-Visitor-Token'] = visitorToken;
       }
+      const shouldPersistMemory = Boolean(
+        rememberDetails && (canRememberCheckoutDetails || user?.emailVerified)
+      );
+      const shouldUpdateDefault =
+        !hasSavedDefaultAddress || updateSavedDefaultAddress;
+
       const res = await fetch('/api/orders', {
         method: 'POST',
         headers,
@@ -513,13 +653,20 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         body: JSON.stringify({
           customerName: effectiveName,
           customerPhone: effectivePhone,
+          customerEmail: effectiveEmail,
+          rememberCheckoutDetails: shouldPersistMemory,
+          updateDefaultAddress: shouldUpdateDefault,
           clientOrderKey: `${clientOrderKey}_${overridePaymentMethod}`,
-          addressId: validInitialSelectedAddress?.id,
+          addressId:
+            !isAddressModifiedFromSaved || shouldUpdateDefault
+              ? validInitialSelectedAddress?.id
+              : undefined,
           addressText: effectiveAddress,
           addressPayload: validInitialSelectedAddress
             ? {
                 ...validInitialSelectedAddress,
                 recipientName: effectiveName,
+                phone: effectivePhone || validInitialSelectedAddress.phone,
                 streetLocality: effectiveAddress,
                 formattedAddress: effectiveAddress,
                 lat: activeCoords?.lat,
@@ -527,6 +674,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               }
             : {
                 recipientName: effectiveName,
+                phone: effectivePhone,
                 streetLocality: effectiveAddress,
                 formattedAddress: effectiveAddress,
                 lat: activeCoords?.lat,
@@ -569,8 +717,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         onVisitorIdentityIssued?.(data.visitorId, data.visitorToken);
       }
 
+      if (shouldPersistMemory) {
+        onSaveProfile?.(
+          {
+            name: effectiveName,
+            phone: effectivePhone,
+            email: effectiveEmail,
+            addressText: effectiveAddress,
+            lat: activeCoords?.lat,
+            lng: activeCoords?.lng,
+            consentToSave: true,
+          },
+          { updateSavedDefaultAddress: shouldUpdateDefault }
+        );
+      }
+
       const savedOrder: OrderRecord = data.order;
-      onOrderCreated(savedOrder);
+      onOrderCreated(savedOrder, {
+        updateSavedDefaultAddress: shouldUpdateDefault,
+        rememberDetails: shouldPersistMemory,
+      });
       return savedOrder;
     } catch {
       setError(
@@ -857,7 +1023,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </div>
               </div>
 
-              {/* Customer Name & Optional Instructions */}
+              {/* Customer Name, Mobile Number, Email & Optional Instructions */}
               <div className="rounded-2xl bg-white border border-[#E6DCD3] p-4 space-y-3 shadow-sm">
                 <div>
                   <label
@@ -874,6 +1040,75 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     placeholder="Enter your full name"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#DFD3C8] text-sm text-[#18110D] placeholder-[#9B8878] focus:outline-none focus:border-[#F26522]"
                   />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="checkout-customer-phone"
+                    className="block text-xs font-bold text-[#18110D] mb-1.5"
+                  >
+                    Mobile Number
+                  </label>
+                  <input
+                    id="checkout-customer-phone"
+                    type="tel"
+                    inputMode="tel"
+                    autoComplete="tel"
+                    value={customerPhone}
+                    onChange={(e) =>
+                      setCustomerPhone(e.target.value.replace(/[^\d+\s-]/g, '').slice(0, 16))
+                    }
+                    placeholder="Enter 10-digit mobile number"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#DFD3C8] text-sm text-[#18110D] placeholder-[#9B8878] focus:outline-none focus:border-[#F26522]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="checkout-customer-email"
+                    className="block text-xs font-bold text-[#18110D] mb-1.5"
+                  >
+                    Email Address (Optional)
+                  </label>
+                  <input
+                    id="checkout-customer-email"
+                    type="email"
+                    autoComplete="email"
+                    value={customerEmail}
+                    onChange={(e) => setCustomerEmail(e.target.value)}
+                    placeholder="e.g. name@gmail.com"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-[#DFD3C8] text-sm text-[#18110D] placeholder-[#9B8878] focus:outline-none focus:border-[#F26522]"
+                  />
+                  {!user?.emailVerified && onVerifiedCustomerAuth && (
+                    <CustomerEmailVerifyInline
+                      email={customerEmail}
+                      theme="light"
+                      visitorToken={visitorToken}
+                      onVerifiedSuccess={(verified) => {
+                        onVerifiedCustomerAuth(verified);
+                        const rem = verified.rememberedProfile;
+                        if (rem) {
+                          if (rem.fullName) setCustomerName(rem.fullName);
+                          if (rem.mobileNumber) setCustomerPhone(rem.mobileNumber);
+                          if (rem.email) setCustomerEmail(rem.email);
+                          if (rem.deliveryAddress) {
+                            setCustomerDeliveryAddress(rem.deliveryAddress);
+                            if (
+                              typeof rem.lat === 'number' &&
+                              typeof rem.lng === 'number'
+                            ) {
+                              setCustomerSelectedDeliveryLocation({
+                                lat: rem.lat,
+                                lng: rem.lng,
+                              });
+                              setLocationConfirmed(true);
+                              setIsEditingAddress(false);
+                            }
+                          }
+                        }
+                      }}
+                    />
+                  )}
                 </div>
 
                 <div>
@@ -1132,8 +1367,82 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                         ))}
                       </div>
                     )}
+
+                    {/* Address Overwrite Protection & Consent Controls */}
+                    {isAddressModifiedFromSaved && (
+                      <label className="flex items-start gap-2 pt-2 border-t border-[#EFE8E1] cursor-pointer text-xs text-[#18110D]">
+                        <input
+                          type="checkbox"
+                          data-testid="checkout-update-default-address-checkbox"
+                          checked={updateSavedDefaultAddress}
+                          onChange={(e) =>
+                            setUpdateSavedDefaultAddress(e.target.checked)
+                          }
+                          className="w-4 h-4 rounded accent-[#F26522] mt-0.5"
+                        />
+                        <span>
+                          Also update my saved default address with this new location
+                        </span>
+                      </label>
+                    )}
                   </div>
                 )}
+
+                {/* Remember Checkout Details Consent & Quick Clear Control */}
+                <div className="pt-2.5 border-t border-[#EFE8E1] space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 cursor-pointer text-xs text-[#5C493C]">
+                      <input
+                        type="checkbox"
+                        data-testid="checkout-remember-details-checkbox"
+                        checked={rememberDetails}
+                        onChange={async (e) => {
+                          const next = e.target.checked;
+                          setRememberDetails(next);
+                          if (
+                            next &&
+                            !canRememberCheckoutDetails &&
+                            !user?.emailVerified &&
+                            onAcceptCookiesForMemory
+                          ) {
+                            await onAcceptCookiesForMemory();
+                          }
+                        }}
+                        className="w-4 h-4 rounded accent-[#F26522]"
+                      />
+                      <span>
+                        Remember my checkout details for faster future orders
+                      </span>
+                    </label>
+
+                    {hasAnySavedMemory && onClearRememberedProfile && (
+                      <button
+                        type="button"
+                        data-testid="checkout-clear-saved-btn"
+                        onClick={() => {
+                          void onClearRememberedProfile({ stopRemembering: true });
+                          setCustomerName('');
+                          setCustomerPhone('');
+                          setCustomerEmail('');
+                          setRememberDetails(false);
+                        }}
+                        className="text-[11px] font-bold text-[#C83E0B] hover:underline shrink-0"
+                      >
+                        Clear Saved Info
+                      </button>
+                    )}
+                  </div>
+
+                  {rememberDetails &&
+                    !canRememberCheckoutDetails &&
+                    !user?.emailVerified && (
+                      <p className="text-[11px] text-[#7D6859]">
+                        {cookieConsentStatus === 'declined'
+                          ? 'Optional cookies are declined. Accept cookies or verify your email above to remember details.'
+                          : 'Cookie consent is required to remember checkout details in this browser.'}
+                      </p>
+                    )}
+                </div>
               </div>
 
               {/* Delivery Distance & Minimum Order Eligibility Status (White, English-only) */}

@@ -3,9 +3,12 @@ import type { Request, Response, NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
 import type {
   CustomerUser,
   OrderRecord,
+  RememberedCustomerProfileRecord,
   SavedAddress,
 } from '../src/types/fusion.ts';
 import {
@@ -25,10 +28,17 @@ import {
   validateIndianAddress,
 } from '../src/utils/ordering.ts';
 import {
+  normalizeComparableAddress,
+  normalizeMobileNumberInput,
+  validateOptionalEmail,
+  validateOptionalMobileNumber,
+} from '../src/utils/customerMemory.ts';
+import {
   evaluateDeliveryEligibility,
 } from '../src/utils/deliveryRules.ts';
 import { getRestaurantOperatingStatus } from '../src/utils/restaurantHours.ts';
 import {
+  DATA_RETENTION_TTL_MS,
   SESSION_DURATION_MS,
   createSignedSessionToken,
   db,
@@ -36,7 +46,7 @@ import {
   pruneExpiredDataFromDb,
   pruneExpiredOrdersFromDb,
   recordAuditLog,
-  resolveUserFromSessionToken,
+  resolveSessionWithVerification,
   revokeSessionToken,
   saveDatabase,
   saveDatabaseAsync,
@@ -51,6 +61,7 @@ import {
   normalizeEmail,
   sanitizeUserForClient,
   timingSafeCompareStrings,
+  verifyFirebaseGoogleIdToken,
   verifyOAuthStateToken,
   verifySameOriginMutation,
   verifySignedVisitorToken,
@@ -62,6 +73,21 @@ const SESSION_COOKIE_NAME = 'fusion_session_token';
 const VISITOR_TOKEN_COOKIE_NAME = 'fusion_visitor_token';
 const OAUTH_STATE_COOKIE_NAME = 'fusion_oauth_state';
 const COOKIE_CONSENT_NAME = 'fusion_cookie_consent';
+
+function getFirebaseProjectId(): string {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as {
+        projectId?: string;
+      };
+      if (parsed.projectId) return parsed.projectId;
+    }
+  } catch {
+    // ignore fallback
+  }
+  return process.env.FIREBASE_PROJECT_ID || 'sage-azimuth-b7cvm';
+}
 
 const SERVER_SPECIAL_ITEMS: Record<
   string,
@@ -85,14 +111,20 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function getAuthenticatedUser(req: Request): CustomerUser | null {
+function getAuthenticatedSession(
+  req: Request
+): { user: CustomerUser; emailVerified: boolean } | null {
   const bearerHeader = req.headers.authorization || '';
   const bearerToken = bearerHeader.startsWith('Bearer ')
     ? bearerHeader.slice(7).trim()
     : '';
   const token = bearerToken || req.cookies?.[SESSION_COOKIE_NAME];
   if (!token) return null;
-  return resolveUserFromSessionToken(token);
+  return resolveSessionWithVerification(token);
+}
+
+function getAuthenticatedUser(req: Request): CustomerUser | null {
+  return getAuthenticatedSession(req)?.user || null;
 }
 
 function getVerifiedVisitorId(req: Request): string {
@@ -131,19 +163,210 @@ function setSessionCookie(res: Response, token: string, req?: Request) {
   });
 }
 
-function setVisitorCookies(res: Response, visitorId: string, req?: Request): string {
+function setVisitorCookies(
+  res: Response,
+  visitorId: string,
+  req?: Request,
+  markConsentAccepted = false
+): string {
   const signedVisitorToken = createSignedVisitorToken(visitorId);
   appendSetCookieHeader(res, VISITOR_TOKEN_COOKIE_NAME, signedVisitorToken, {
     httpOnly: true,
     maxAgeMs: SESSION_DURATION_MS,
     req,
   });
-  appendSetCookieHeader(res, COOKIE_CONSENT_NAME, 'accepted', {
-    httpOnly: false,
-    maxAgeMs: SESSION_DURATION_MS,
-    req,
-  });
+  if (markConsentAccepted) {
+    appendSetCookieHeader(res, COOKIE_CONSENT_NAME, 'accepted', {
+      httpOnly: false,
+      maxAgeMs: DATA_RETENTION_TTL_MS,
+      req,
+    });
+  }
   return signedVisitorToken;
+}
+
+function getVisitorCookieConsentState(
+  req: Request,
+  visitorId: string
+): {
+  status: 'unset' | 'accepted' | 'declined';
+  accepted: boolean;
+  rememberCheckoutDetails: boolean;
+  expiresAtMs?: number;
+} {
+  const now = Date.now();
+  const stored = visitorId ? db.visitorConsentPrefs?.[visitorId] : undefined;
+  if (stored) {
+    if (stored.expiresAtMs && stored.expiresAtMs <= now) {
+      if (db.visitorConsentPrefs) {
+        delete db.visitorConsentPrefs[visitorId];
+      }
+      return {
+        status: 'unset',
+        accepted: false,
+        rememberCheckoutDetails: false,
+      };
+    }
+    return {
+      status: stored.accepted ? 'accepted' : 'declined',
+      accepted: Boolean(stored.accepted),
+      rememberCheckoutDetails:
+        Boolean(stored.accepted) && Boolean(stored.rememberCheckoutDetails),
+      expiresAtMs: stored.expiresAtMs,
+    };
+  }
+  const cookieRaw =
+    typeof req.cookies?.[COOKIE_CONSENT_NAME] === 'string'
+      ? req.cookies[COOKIE_CONSENT_NAME].trim()
+      : '';
+  if (cookieRaw === 'accepted') {
+    return {
+      status: 'accepted',
+      accepted: true,
+      rememberCheckoutDetails: true,
+    };
+  }
+  if (cookieRaw === 'declined') {
+    return {
+      status: 'declined',
+      accepted: false,
+      rememberCheckoutDetails: false,
+    };
+  }
+  return {
+    status: 'unset',
+    accepted: false,
+    rememberCheckoutDetails: false,
+  };
+}
+
+function findActiveRememberedProfile(
+  ownerType: 'verified_email' | 'visitor',
+  ownerKey: string,
+  nowMs: number = Date.now()
+): RememberedCustomerProfileRecord | null {
+  if (!Array.isArray(db.rememberedCustomerProfiles) || !ownerKey) {
+    return null;
+  }
+  const found = db.rememberedCustomerProfiles.find(
+    (p) =>
+      p.ownerType === ownerType &&
+      p.ownerKey === ownerKey &&
+      p.rememberDetails !== false &&
+      p.expiresAtMs > nowMs
+  );
+  return found || null;
+}
+
+function getAuthorizedRememberedProfile(
+  req: Request,
+  session: { user: CustomerUser; emailVerified: boolean } | null,
+  visitorId: string
+): RememberedCustomerProfileRecord | null {
+  const now = Date.now();
+  if (session && session.emailVerified) {
+    if (session.user.rememberCheckoutDetails === false) {
+      return null;
+    }
+    const emailKey = normalizeEmail(session.user.email);
+    const byEmail = findActiveRememberedProfile('verified_email', emailKey, now);
+    if (byEmail) return byEmail;
+  }
+  if (visitorId) {
+    const cookiePref = getVisitorCookieConsentState(req, visitorId);
+    if (cookiePref.accepted && cookiePref.rememberCheckoutDetails) {
+      const byVisitor = findActiveRememberedProfile('visitor', visitorId, now);
+      if (byVisitor) return byVisitor;
+    }
+  }
+  return null;
+}
+
+function upsertRememberedProfileRecord(params: {
+  ownerType: 'verified_email' | 'visitor';
+  ownerKey: string;
+  fullName: string;
+  mobileNumber: string;
+  email: string;
+  deliveryAddress: string;
+  lat?: number;
+  lng?: number;
+  verifiedEmail?: boolean;
+  preserveExistingAddressIfEmpty?: boolean;
+  updateExistingAddress?: boolean;
+}): RememberedCustomerProfileRecord {
+  if (!Array.isArray(db.rememberedCustomerProfiles)) {
+    db.rememberedCustomerProfiles = [];
+  }
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const existingIdx = db.rememberedCustomerProfiles.findIndex(
+    (p) => p.ownerType === params.ownerType && p.ownerKey === params.ownerKey
+  );
+  const existing = existingIdx >= 0 ? db.rememberedCustomerProfiles[existingIdx] : null;
+
+  const shouldKeepExistingAddress =
+    Boolean(existing?.deliveryAddress) &&
+    params.updateExistingAddress === false;
+
+  const nextAddress = shouldKeepExistingAddress
+    ? existing!.deliveryAddress
+    : params.deliveryAddress.trim() || (params.preserveExistingAddressIfEmpty ? existing?.deliveryAddress || '' : '');
+
+  const nextLat = shouldKeepExistingAddress
+    ? existing!.lat
+    : typeof params.lat === 'number' && Number.isFinite(params.lat)
+      ? params.lat
+      : existing?.lat;
+  const nextLng = shouldKeepExistingAddress
+    ? existing!.lng
+    : typeof params.lng === 'number' && Number.isFinite(params.lng)
+      ? params.lng
+      : existing?.lng;
+
+  const record: RememberedCustomerProfileRecord = {
+    id: existing?.id || `rem_${crypto.randomUUID().slice(0, 10)}`,
+    ownerType: params.ownerType,
+    ownerKey: params.ownerKey,
+    fullName: params.fullName.trim().slice(0, 100),
+    mobileNumber: normalizeMobileNumberInput(params.mobileNumber),
+    email: validateOptionalEmail(params.email).normalized,
+    deliveryAddress: nextAddress.slice(0, 500),
+    lat: nextLat,
+    lng: nextLng,
+    rememberDetails: true,
+    verifiedEmail: Boolean(params.verifiedEmail ?? existing?.verifiedEmail),
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+    expiresAtMs: now + DATA_RETENTION_TTL_MS,
+  };
+
+  if (existingIdx >= 0) {
+    db.rememberedCustomerProfiles[existingIdx] = record;
+  } else {
+    db.rememberedCustomerProfiles.push(record);
+  }
+  return record;
+}
+
+function deleteRememberedProfilesForContext(
+  session: { user: CustomerUser; emailVerified: boolean } | null,
+  visitorId: string
+): number {
+  if (!Array.isArray(db.rememberedCustomerProfiles)) return 0;
+  const before = db.rememberedCustomerProfiles.length;
+  const emailKey =
+    session && session.emailVerified ? normalizeEmail(session.user.email) : '';
+  db.rememberedCustomerProfiles = db.rememberedCustomerProfiles.filter((p) => {
+    if (visitorId && p.ownerType === 'visitor' && p.ownerKey === visitorId) {
+      return false;
+    }
+    if (emailKey && p.ownerType === 'verified_email' && p.ownerKey === emailKey) {
+      return false;
+    }
+    return true;
+  });
+  return before - db.rememberedCustomerProfiles.length;
 }
 
 function clearSessionCookie(res: Response, req?: Request) {
@@ -858,7 +1081,14 @@ function getRedirectUri(req: Request): string {
   return `${appUrl}/auth/callback`;
 }
 
-export function createFusionApp() {
+export interface CreateFusionAppOptions {
+  onEmailOtpIssued?: (email: string, code: string) => void;
+  verifyFirebaseIdToken?: typeof verifyFirebaseGoogleIdToken;
+}
+
+export function createFusionApp(options: CreateFusionAppOptions = {}) {
+  const firebaseTokenVerifier =
+    options.verifyFirebaseIdToken || verifyFirebaseGoogleIdToken;
   if (process.env.NODE_ENV === 'production' || isServerlessRuntime()) {
     const missingProdSecrets: string[] = [];
     if (!(process.env.SESSION_SECRET || '').trim()) missingProdSecrets.push('SESSION_SECRET');
@@ -951,13 +1181,14 @@ export function createFusionApp() {
   // --- BOOTSTRAP & PUBLIC CONFIG ---
   app.get('/api/bootstrap', (req: Request, res: Response) => {
     pruneExpiredOrdersFromDb();
-    const user = getAuthenticatedUser(req);
+    const session = getAuthenticatedSession(req);
+    const user = session?.user || null;
     let visitorId = getVerifiedVisitorId(req);
     let issuedVisitorToken: string | undefined;
 
     if (!user && !visitorId) {
       visitorId = `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-      issuedVisitorToken = setVisitorCookies(res, visitorId, req);
+      issuedVisitorToken = setVisitorCookies(res, visitorId, req, false);
     }
 
     const ownerId = user
@@ -988,6 +1219,13 @@ export function createFusionApp() {
       })
     );
 
+    const cookieConsent = getVisitorCookieConsentState(req, visitorId);
+    const rememberedProfile = getAuthorizedRememberedProfile(
+      req,
+      session,
+      visitorId
+    );
+
     const { isConfigured, clientId } = getGoogleOAuthConfig();
     const serverNowMs = Date.now();
     const operatingStatus = getRestaurantOperatingStatus(serverNowMs);
@@ -1000,9 +1238,11 @@ export function createFusionApp() {
       restaurants: db.restaurants,
       reviews: DEMO_CUSTOMER_REVIEWS,
       settings: db.settings,
-      user: user ? sanitizeUserForClient(user) : null,
+      user: user ? sanitizeUserForClient(user, session?.emailVerified) : null,
       visitorId: visitorId || undefined,
       visitorToken: issuedVisitorToken,
+      cookieConsent,
+      rememberedProfile,
       addresses: userAddresses,
       orders: userOrders,
       authConfig: {
@@ -1183,6 +1423,8 @@ export function createFusionApp() {
           avatar: profile.picture || '',
           role: 'customer',
           authProvider: 'google',
+          emailVerified: true,
+          rememberCheckoutDetails: true,
           favouriteDishIds: [],
           createdAt: nowIso,
           lastActiveAt: nowIso,
@@ -1193,13 +1435,15 @@ export function createFusionApp() {
         user.avatar = profile.picture || user.avatar;
         user.role = 'customer';
         user.permissions = undefined;
+        user.emailVerified = true;
         user.lastActiveAt = nowIso;
       }
 
-      const sessionToken = createSignedSessionToken(user);
+      const sessionToken = createSignedSessionToken(user, true);
       db.sessions.push({
         token: sessionToken,
         userId: user.id,
+        emailVerified: true,
         createdAt: nowIso,
         expiresAt: Date.now() + SESSION_DURATION_MS,
       });
@@ -1247,39 +1491,67 @@ export function createFusionApp() {
 
   app.get(['/auth/callback', '/auth/callback/'], oauthCallbackHandler);
 
-  // Customer-only Session Sign-In (supports Firebase Google Sign-In & Customer Name/Email Sign-In; zero admin/owner roles)
+  // Customer-only Session Sign-In (supports verified Firebase Google ID token & quick session)
   app.post(
     '/api/auth/session-signin',
     authRateLimiter,
     async (req: Request, res: Response) => {
-      const { email, name, phone, avatar, authProvider } = req.body as {
+      const { email, name, phone, avatar, authProvider, firebaseIdToken } = req.body as {
         email?: string;
         name?: string;
         phone?: string;
         avatar?: string;
         authProvider?: string;
+        firebaseIdToken?: string;
       };
 
-      const cleanEmail = normalizeEmail(email);
+      let verifiedClaims: {
+        uid: string;
+        email: string;
+        emailVerified: boolean;
+        name?: string;
+        picture?: string;
+      } | null = null;
+
+      if (typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+        verifiedClaims = await firebaseTokenVerifier(
+          firebaseIdToken.trim(),
+          getFirebaseProjectId()
+        );
+        if (!verifiedClaims || !verifiedClaims.emailVerified) {
+          res.status(401).json({
+            error: 'Could not verify your Google sign-in token. Please try again.',
+          });
+          return;
+        }
+      }
+
+      const cleanEmail = verifiedClaims
+        ? verifiedClaims.email
+        : normalizeEmail(email);
       if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
         res.status(400).json({ error: 'Please enter a valid Google email address.' });
         return;
       }
 
       const cleanName =
-        (name || '').trim() ||
+        (verifiedClaims?.name || name || '').trim() ||
         cleanEmail
           .split('@')[0]
           .replace(/[._0-9]+/g, ' ')
           .replace(/\b\w/g, (l) => l.toUpperCase()) ||
         'Fusion Guest';
 
+      const rawAvatar = verifiedClaims?.picture || avatar;
       const cleanAvatar =
-        typeof avatar === 'string' && avatar.startsWith('https://')
-          ? avatar.slice(0, 1000)
+        typeof rawAvatar === 'string' && rawAvatar.startsWith('https://')
+          ? rawAvatar.slice(0, 1000)
           : '';
       const resolvedAuthProvider =
-        authProvider === 'google' ? 'google' : 'google_workspace_session';
+        verifiedClaims || authProvider === 'google'
+          ? 'google'
+          : 'google_workspace_session';
+      const sessionEmailVerified = Boolean(verifiedClaims?.emailVerified);
 
       const nowIso = new Date().toISOString();
       let user = db.users.find((u) => normalizeEmail(u.email) === cleanEmail);
@@ -1293,28 +1565,36 @@ export function createFusionApp() {
           id: `usr_${crypto.randomUUID().slice(0, 8)}`,
           name: cleanName.slice(0, 100),
           email: cleanEmail,
-          phone: (phone || '').trim().slice(0, 30),
+          phone: normalizeMobileNumberInput(phone).slice(0, 30),
           avatar: cleanAvatar,
           role: 'customer',
           authProvider: resolvedAuthProvider,
+          emailVerified: sessionEmailVerified,
+          rememberCheckoutDetails: true,
           favouriteDishIds: [],
           createdAt: nowIso,
           lastActiveAt: nowIso,
         };
         db.users.push(user);
       } else {
-        if (name && name.trim()) user.name = name.trim().slice(0, 100);
-        if (phone && phone.trim()) user.phone = phone.trim().slice(0, 30);
+        if ((verifiedClaims?.name || name) && cleanName) {
+          user.name = cleanName.slice(0, 100);
+        }
+        if (phone && phone.trim()) {
+          user.phone = normalizeMobileNumberInput(phone).slice(0, 30);
+        }
         if (cleanAvatar) user.avatar = cleanAvatar;
+        if (sessionEmailVerified) user.emailVerified = true;
         user.role = 'customer';
         user.permissions = undefined;
         user.lastActiveAt = nowIso;
       }
 
-      const sessionToken = createSignedSessionToken(user);
+      const sessionToken = createSignedSessionToken(user, sessionEmailVerified);
       db.sessions.push({
         token: sessionToken,
         userId: user.id,
+        emailVerified: sessionEmailVerified,
         createdAt: nowIso,
         expiresAt: Date.now() + SESSION_DURATION_MS,
       });
@@ -1331,36 +1611,443 @@ export function createFusionApp() {
         )
       );
 
+      const rememberedProfile =
+        sessionEmailVerified && user.rememberCheckoutDetails !== false
+          ? findActiveRememberedProfile('verified_email', cleanEmail)
+          : null;
+
       res.json({
-        user: sanitizeUserForClient(user),
+        user: sanitizeUserForClient(user, sessionEmailVerified),
         token: sessionToken,
         addresses,
         orders,
+        rememberedProfile,
       });
     }
   );
 
-  // Cookie Consent & Signed Anonymous Visitor Token Endpoint
-  app.post('/api/auth/cookie-consent', (req: Request, res: Response) => {
+  // Cookie Consent & Signed Anonymous Visitor Token Endpoint (supports Accept + Decline + Personalization toggle)
+  app.post('/api/auth/cookie-consent', async (req: Request, res: Response) => {
     const existingVerifiedId = getVerifiedVisitorId(req);
     const finalVisitorId =
       existingVerifiedId ||
       `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
 
-    const visitorToken = setVisitorCookies(res, finalVisitorId, req);
+    const accepted = req.body?.accepted !== false;
+    const rememberCheckoutDetails = accepted
+      ? req.body?.rememberCheckoutDetails !== false
+      : false;
+
+    const now = Date.now();
+    if (!db.visitorConsentPrefs || typeof db.visitorConsentPrefs !== 'object') {
+      db.visitorConsentPrefs = {};
+    }
+    db.visitorConsentPrefs[finalVisitorId] = {
+      accepted,
+      rememberCheckoutDetails,
+      updatedAt: new Date(now).toISOString(),
+      expiresAtMs: now + DATA_RETENTION_TTL_MS,
+    };
+
+    const visitorToken = setVisitorCookies(res, finalVisitorId, req, accepted);
+    if (!accepted) {
+      clearCookieHeader(res, COOKIE_CONSENT_NAME, { httpOnly: false, req });
+    }
+    if (!accepted || !rememberCheckoutDetails) {
+      deleteRememberedProfilesForContext(null, finalVisitorId);
+    }
+
+    await saveDatabaseAsync();
+
+    const session = getAuthenticatedSession(req);
+    const rememberedProfile = getAuthorizedRememberedProfile(
+      req,
+      session,
+      finalVisitorId
+    );
+
     res.json({
-      cookieAccepted: true,
+      cookieAccepted: accepted,
+      cookieConsent: {
+        status: accepted ? 'accepted' : 'declined',
+        accepted,
+        rememberCheckoutDetails,
+        expiresAtMs: now + DATA_RETENTION_TTL_MS,
+      },
       visitorId: finalVisitorId,
       visitorToken,
+      rememberedProfile,
     });
   });
 
+  // --- REMEMBERED CUSTOMER CHECKOUT PROFILE (CONSENT & VERIFICATION GATED) ---
+  app.get('/api/customer/remembered-profile', (req: Request, res: Response) => {
+    pruneExpiredOrdersFromDb();
+    const session = getAuthenticatedSession(req);
+    const visitorId = getVerifiedVisitorId(req);
+    const rememberedProfile = getAuthorizedRememberedProfile(
+      req,
+      session,
+      visitorId
+    );
+    res.json({
+      rememberedProfile,
+      cookieConsent: getVisitorCookieConsentState(req, visitorId),
+    });
+  });
+
+  app.put('/api/customer/remembered-profile', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    let visitorId = getVerifiedVisitorId(req);
+    let issuedVisitorToken: string | undefined;
+
+    if (!session && !visitorId) {
+      visitorId = `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      issuedVisitorToken = setVisitorCookies(res, visitorId, req, false);
+    }
+
+    const rememberDetails = req.body?.rememberDetails !== false;
+    if (!rememberDetails) {
+      deleteRememberedProfilesForContext(session, visitorId);
+      if (session?.user) {
+        session.user.rememberCheckoutDetails = false;
+      }
+      if (visitorId && db.visitorConsentPrefs?.[visitorId]) {
+        db.visitorConsentPrefs[visitorId].rememberCheckoutDetails = false;
+        db.visitorConsentPrefs[visitorId].updatedAt = new Date().toISOString();
+      }
+      await saveDatabaseAsync();
+      res.json({
+        rememberedProfile: null,
+        rememberDetails: false,
+        visitorId: !session ? visitorId : undefined,
+        visitorToken: issuedVisitorToken,
+      });
+      return;
+    }
+
+    const cookiePref = getVisitorCookieConsentState(req, visitorId);
+    const canSaveForVerifiedUser = Boolean(session && session.emailVerified);
+    const canSaveForVisitorCookie = Boolean(
+      visitorId && cookiePref.accepted && cookiePref.rememberCheckoutDetails
+    );
+
+    if (!canSaveForVerifiedUser && !canSaveForVisitorCookie) {
+      res.status(403).json({
+        error:
+          'Accept cookies with checkout memory enabled or verify your email before saving checkout details.',
+      });
+      return;
+    }
+
+    const phoneValidation = validateOptionalMobileNumber(req.body?.mobileNumber);
+    if (!phoneValidation.valid) {
+      res.status(400).json({ error: phoneValidation.error });
+      return;
+    }
+    const emailValidation = validateOptionalEmail(req.body?.email);
+    if (!emailValidation.valid) {
+      res.status(400).json({ error: emailValidation.error });
+      return;
+    }
+
+    const fullName = String(req.body?.fullName || session?.user.name || '')
+      .trim()
+      .slice(0, 100);
+    const deliveryAddress = String(req.body?.deliveryAddress || '')
+      .trim()
+      .slice(0, 500);
+    const parsedLat = Number(req.body?.lat);
+    const parsedLng = Number(req.body?.lng);
+    const updateDefaultAddress = req.body?.updateDefaultAddress !== false;
+
+    let savedRecord: RememberedCustomerProfileRecord | null = null;
+    if (canSaveForVerifiedUser && session) {
+      session.user.rememberCheckoutDetails = true;
+      if (fullName) session.user.name = fullName;
+      if (phoneValidation.normalized) session.user.phone = phoneValidation.normalized;
+      session.user.lastActiveAt = new Date().toISOString();
+
+      savedRecord = upsertRememberedProfileRecord({
+        ownerType: 'verified_email',
+        ownerKey: normalizeEmail(session.user.email),
+        fullName: fullName || session.user.name,
+        mobileNumber: phoneValidation.normalized || session.user.phone || '',
+        email: emailValidation.normalized || normalizeEmail(session.user.email),
+        deliveryAddress,
+        lat: Number.isFinite(parsedLat) ? parsedLat : undefined,
+        lng: Number.isFinite(parsedLng) ? parsedLng : undefined,
+        verifiedEmail: true,
+        updateExistingAddress: updateDefaultAddress,
+      });
+    }
+
+    if (canSaveForVisitorCookie && visitorId) {
+      const visitorSaved = upsertRememberedProfileRecord({
+        ownerType: 'visitor',
+        ownerKey: visitorId,
+        fullName,
+        mobileNumber: phoneValidation.normalized,
+        email: emailValidation.normalized,
+        deliveryAddress,
+        lat: Number.isFinite(parsedLat) ? parsedLat : undefined,
+        lng: Number.isFinite(parsedLng) ? parsedLng : undefined,
+        verifiedEmail: canSaveForVerifiedUser,
+        updateExistingAddress: updateDefaultAddress,
+      });
+      if (!savedRecord) savedRecord = visitorSaved;
+    }
+
+    await saveDatabaseAsync();
+    res.json({
+      rememberedProfile: savedRecord,
+      rememberDetails: true,
+      visitorId: !session ? visitorId : undefined,
+      visitorToken: issuedVisitorToken,
+    });
+  });
+
+  app.delete('/api/customer/remembered-profile', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    const visitorId = getVerifiedVisitorId(req);
+    const stopRemembering = req.query.stopRemembering === '1' || req.body?.stopRemembering === true;
+    const clearSavedAddresses = req.query.clearAddresses === '1' || req.body?.clearAddresses === true;
+
+    const deletedCount = deleteRememberedProfilesForContext(session, visitorId);
+
+    if (session?.user) {
+      if (stopRemembering) {
+        session.user.rememberCheckoutDetails = false;
+      }
+      if (clearSavedAddresses) {
+        session.user.phone = '';
+      }
+    }
+    if (visitorId && db.visitorConsentPrefs?.[visitorId] && stopRemembering) {
+      db.visitorConsentPrefs[visitorId].rememberCheckoutDetails = false;
+      db.visitorConsentPrefs[visitorId].updatedAt = new Date().toISOString();
+    }
+
+    if (clearSavedAddresses) {
+      const ownerId = getEffectiveOwnerId(req, session?.user || null);
+      if (ownerId) {
+        const activeOrderAddressIds = new Set(
+          db.orders
+            .filter(
+              (o) =>
+                o.userId === ownerId &&
+                o.stage !== 'Delivered' &&
+                o.stage !== 'Rejected'
+            )
+            .map((o) => o.address?.id)
+            .filter(Boolean)
+        );
+        db.addresses = db.addresses.filter(
+          (a) => a.userId !== ownerId || activeOrderAddressIds.has(a.id)
+        );
+      }
+    }
+
+    await saveDatabaseAsync();
+    res.json({
+      cleared: true,
+      deletedCount,
+      rememberedProfile: null,
+    });
+  });
+
+  // --- EMAIL OTP VERIFICATION (RETURNING CUSTOMER IDENTITY WITHOUT TRACKING COOKIES) ---
+  const emailOtpChallenges = new Map<
+    string,
+    { codeHash: string; expiresAtMs: number; attempts: number }
+  >();
+  const emailVerifyLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 6,
+    keyPrefix: 'email-otp',
+    message: 'Too many verification requests. Please wait a minute.',
+  });
+
+  app.post(
+    '/api/customer/email-verify/request',
+    emailVerifyLimiter,
+    async (req: Request, res: Response) => {
+      const emailCheck = validateOptionalEmail(req.body?.email);
+      if (!emailCheck.valid || !emailCheck.normalized) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+
+      const targetEmail = emailCheck.normalized;
+      const otpCode = String(crypto.randomInt(100000, 999999));
+      const codeHash = crypto
+        .createHash('sha256')
+        .update(`${targetEmail}:${otpCode}:${getSigningSecret()}`)
+        .digest('hex');
+
+      emailOtpChallenges.set(targetEmail, {
+        codeHash,
+        expiresAtMs: Date.now() + 10 * 60 * 1000,
+        attempts: 0,
+      });
+
+      options.onEmailOtpIssued?.(targetEmail, otpCode);
+
+      const resendKey = (process.env.RESEND_API_KEY || '').trim();
+      let emailDeliveryConfigured = false;
+
+      if (resendKey) {
+        try {
+          const fromEmail =
+            (process.env.RESEND_FROM_EMAIL || '').trim() ||
+            'Fusion Kitchen <onboarding@resend.dev>';
+          const mailRes = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: fromEmail,
+              to: [targetEmail],
+              subject: 'Your Fusion Restaurant Verification Code',
+              text: `Your 6-digit Fusion verification code is ${otpCode}. It expires in 10 minutes.`,
+            }),
+            signal: AbortSignal.timeout(5000),
+          });
+          emailDeliveryConfigured = mailRes.ok;
+        } catch {
+          emailDeliveryConfigured = false;
+        }
+      } else if (process.env.NODE_ENV !== 'production') {
+        console.info(
+          `[Fusion Dev Email Verification] Verification code for ${targetEmail}: ${otpCode}`
+        );
+      }
+
+      res.json({
+        ok: true,
+        email: targetEmail,
+        emailDeliveryConfigured,
+        message: emailDeliveryConfigured
+          ? `A 6-digit verification code has been sent to ${targetEmail}.`
+          : 'Email sending service is not configured on this server; please use "Continue with Google" to verify immediately.',
+      });
+    }
+  );
+
+  app.post(
+    '/api/customer/email-verify/confirm',
+    emailVerifyLimiter,
+    async (req: Request, res: Response) => {
+      const emailCheck = validateOptionalEmail(req.body?.email);
+      const code = String(req.body?.code || '').trim();
+
+      if (!emailCheck.valid || !emailCheck.normalized) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (!/^\d{6}$/.test(code)) {
+        res.status(400).json({ error: 'Please enter the 6-digit verification code.' });
+        return;
+      }
+
+      const targetEmail = emailCheck.normalized;
+      const challenge = emailOtpChallenges.get(targetEmail);
+      if (!challenge || challenge.expiresAtMs <= Date.now()) {
+        emailOtpChallenges.delete(targetEmail);
+        res.status(400).json({
+          error: 'Verification code expired or not found. Request a new code.',
+        });
+        return;
+      }
+      if (challenge.attempts >= 5) {
+        emailOtpChallenges.delete(targetEmail);
+        res.status(429).json({
+          error: 'Too many incorrect codes. Please request a fresh verification code.',
+        });
+        return;
+      }
+
+      challenge.attempts += 1;
+      const providedHash = crypto
+        .createHash('sha256')
+        .update(`${targetEmail}:${code}:${getSigningSecret()}`)
+        .digest('hex');
+
+      if (!timingSafeCompareStrings(providedHash, challenge.codeHash)) {
+        res.status(401).json({ error: 'Incorrect verification code.' });
+        return;
+      }
+
+      emailOtpChallenges.delete(targetEmail);
+
+      const nowIso = new Date().toISOString();
+      let user = db.users.find((u) => normalizeEmail(u.email) === targetEmail);
+      if (!user) {
+        user = {
+          id: `usr_${crypto.randomUUID().slice(0, 8)}`,
+          name: targetEmail.split('@')[0],
+          email: targetEmail,
+          phone: '',
+          avatar: '',
+          role: 'customer',
+          authProvider: 'google_workspace_session',
+          emailVerified: true,
+          rememberCheckoutDetails: true,
+          favouriteDishIds: [],
+          createdAt: nowIso,
+          lastActiveAt: nowIso,
+        };
+        db.users.push(user);
+      } else {
+        user.emailVerified = true;
+        user.lastActiveAt = nowIso;
+      }
+
+      const sessionToken = createSignedSessionToken(user, true);
+      db.sessions.push({
+        token: sessionToken,
+        userId: user.id,
+        emailVerified: true,
+        createdAt: nowIso,
+        expiresAt: Date.now() + SESSION_DURATION_MS,
+      });
+      await saveDatabaseAsync();
+      setSessionCookie(res, sessionToken, req);
+
+      const rememberedProfile =
+        user.rememberCheckoutDetails !== false
+          ? findActiveRememberedProfile('verified_email', targetEmail)
+          : null;
+      const addresses = db.addresses.filter((a) => a.userId === user!.id);
+      const orders = pruneExpired24HourOrders(
+        db.orders.filter(
+          (o) =>
+            o.userId === user!.id ||
+            (Boolean(o.customerEmail) &&
+              normalizeEmail(o.customerEmail) === targetEmail)
+        )
+      );
+
+      res.json({
+        verified: true,
+        user: sanitizeUserForClient(user, true),
+        token: sessionToken,
+        addresses,
+        orders,
+        rememberedProfile,
+      });
+    }
+  );
+
   app.get('/api/auth/me', (req: Request, res: Response) => {
-    const user = getAuthenticatedUser(req);
-    if (!user) {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
       res.status(401).json({ error: 'Not authenticated' });
       return;
     }
+    const { user, emailVerified } = session;
     const addresses = db.addresses.filter((a) => a.userId === user.id);
     const orders = pruneExpired24HourOrders(
       db.orders.filter(
@@ -1370,25 +2057,42 @@ export function createFusionApp() {
             normalizeEmail(o.customerEmail) === normalizeEmail(user.email))
       )
     );
-    res.json({ user: sanitizeUserForClient(user), addresses, orders });
+    const rememberedProfile =
+      emailVerified && user.rememberCheckoutDetails !== false
+        ? findActiveRememberedProfile('verified_email', normalizeEmail(user.email))
+        : null;
+    res.json({
+      user: sanitizeUserForClient(user, emailVerified),
+      addresses,
+      orders,
+      rememberedProfile,
+    });
   });
 
   app.put('/api/auth/profile', async (req: Request, res: Response) => {
-    const user = getAuthenticatedUser(req);
-    if (!user) {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
       res.status(401).json({ error: 'Authentication required' });
       return;
     }
-    const { name, phone, favouriteDishIds } = req.body as {
+    const { user, emailVerified } = session;
+    const { name, phone, rememberCheckoutDetails, favouriteDishIds } = req.body as {
       name?: string;
       phone?: string;
+      rememberCheckoutDetails?: boolean;
       favouriteDishIds?: string[];
     };
     if (typeof name === 'string' && name.trim().length >= 1) {
       user.name = name.trim().slice(0, 100);
     }
     if (typeof phone === 'string') {
-      user.phone = phone.trim().slice(0, 30);
+      user.phone = normalizeMobileNumberInput(phone).slice(0, 30);
+    }
+    if (typeof rememberCheckoutDetails === 'boolean') {
+      user.rememberCheckoutDetails = rememberCheckoutDetails;
+      if (!rememberCheckoutDetails) {
+        deleteRememberedProfilesForContext(session, '');
+      }
     }
     if (Array.isArray(favouriteDishIds)) {
       user.favouriteDishIds = favouriteDishIds
@@ -1397,7 +2101,7 @@ export function createFusionApp() {
     }
     user.lastActiveAt = new Date().toISOString();
     await saveDatabaseAsync();
-    res.json({ user: sanitizeUserForClient(user) });
+    res.json({ user: sanitizeUserForClient(user, emailVerified) });
   });
 
   app.post('/api/auth/logout', async (req: Request, res: Response) => {
@@ -2030,13 +2734,14 @@ export function createFusionApp() {
       return;
     }
 
-    const user = getAuthenticatedUser(req);
+    const session = getAuthenticatedSession(req);
+    const user = session?.user || null;
     let visitorId = getVerifiedVisitorId(req);
     let issuedVisitorToken: string | undefined;
 
     if (!user && !visitorId) {
       visitorId = `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
-      issuedVisitorToken = setVisitorCookies(res, visitorId, req);
+      issuedVisitorToken = setVisitorCookies(res, visitorId, req, false);
     }
 
     const ownerId = user ? user.id : `visitor_${visitorId}`;
@@ -2044,6 +2749,9 @@ export function createFusionApp() {
     const {
       customerName: rawCustomerName,
       customerPhone: rawCustomerPhone = '',
+      customerEmail: rawCustomerEmail = '',
+      rememberCheckoutDetails = false,
+      updateDefaultAddress = false,
       adminWhatsappNumber: rawAdminWhatsappNumber,
       items,
       addressId,
@@ -2200,9 +2908,64 @@ export function createFusionApp() {
     }
 
     const nowIso = new Date().toISOString();
+    const existingDefaultSavedAddress = db.addresses.find(
+      (a) => a.userId === ownerId && a.isDefault
+    );
+    const hasExistingSavedAddress = db.addresses.some((a) => a.userId === ownerId);
+
+    const shouldCreateOrReuseSavedAddress = () => {
+      if (
+        deliveryAddress &&
+        candidateAddressText &&
+        normalizeComparableAddress(
+          deliveryAddress.formattedAddress || deliveryAddress.streetLocality
+        ) !== normalizeComparableAddress(candidateAddressText)
+      ) {
+        // Customer edited the delivery address for this order.
+        // Never mutate the existing saved default address in-place; build an order snapshot
+        // and only mark it default if the user explicitly opted to update their saved default.
+        const orderAddressSnapshot: SavedAddress = {
+          id: updateDefaultAddress
+            ? `addr_${crypto.randomUUID().slice(0, 8)}`
+            : deliveryAddress.id,
+          userId: ownerId,
+          visitorId: !user ? visitorId : undefined,
+          label: deliveryAddress.label || 'Home',
+          recipientName: customerName,
+          phone: String(rawCustomerPhone || deliveryAddress.phone || user?.phone || '')
+            .trim()
+            .slice(0, 30),
+          houseDetails: '',
+          streetLocality: candidateAddressText.slice(0, 300),
+          landmark: '',
+          city: '',
+          pinCode: '',
+          formattedAddress: candidateAddressText.slice(0, 500),
+          lat: resolvedCustomerCoords?.lat ?? 0,
+          lng: resolvedCustomerCoords?.lng ?? 0,
+          isDefault: Boolean(updateDefaultAddress),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        if (updateDefaultAddress) {
+          db.addresses.forEach((a) => {
+            if (a.userId === ownerId) a.isDefault = false;
+          });
+          db.addresses.push(orderAddressSnapshot);
+        }
+        deliveryAddress = orderAddressSnapshot;
+        return;
+      }
+    };
+
+    shouldCreateOrReuseSavedAddress();
 
     if (!deliveryAddress && rawAddressText && String(rawAddressText).trim().length >= 3) {
       const cleanAddressText = String(rawAddressText).trim().slice(0, 500);
+      const shouldSetAsDefault = !hasExistingSavedAddress || Boolean(updateDefaultAddress);
+      if (shouldSetAsDefault && existingDefaultSavedAddress) {
+        existingDefaultSavedAddress.isDefault = false;
+      }
       deliveryAddress = {
         id: `addr_${crypto.randomUUID().slice(0, 8)}`,
         userId: ownerId,
@@ -2218,11 +2981,13 @@ export function createFusionApp() {
         formattedAddress: cleanAddressText,
         lat: resolvedCustomerCoords?.lat ?? 0,
         lng: resolvedCustomerCoords?.lng ?? 0,
-        isDefault: true,
+        isDefault: shouldSetAsDefault,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      db.addresses.push(deliveryAddress);
+      if (shouldSetAsDefault) {
+        db.addresses.push(deliveryAddress);
+      }
     } else if (!deliveryAddress && addressPayload) {
       const validation = validateIndianAddress({
         recipientName: customerName,
@@ -2251,6 +3016,11 @@ export function createFusionApp() {
           .filter(Boolean)
           .join(', ');
 
+      const shouldSetAsDefault = !hasExistingSavedAddress || Boolean(updateDefaultAddress);
+      if (shouldSetAsDefault && existingDefaultSavedAddress) {
+        existingDefaultSavedAddress.isDefault = false;
+      }
+
       deliveryAddress = {
         id: `addr_${crypto.randomUUID().slice(0, 8)}`,
         userId: ownerId,
@@ -2272,11 +3042,13 @@ export function createFusionApp() {
         formattedAddress: formattedAddr.slice(0, 500),
         lat: resolvedCustomerCoords?.lat ?? 0,
         lng: resolvedCustomerCoords?.lng ?? 0,
-        isDefault: true,
+        isDefault: shouldSetAsDefault,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      db.addresses.push(deliveryAddress);
+      if (shouldSetAsDefault) {
+        db.addresses.push(deliveryAddress);
+      }
     }
 
     if (!deliveryAddress) {
@@ -2561,6 +3333,48 @@ export function createFusionApp() {
 
     if (user) {
       user.lastActiveAt = nowIso;
+      if (customerPhone && session?.emailVerified) {
+        user.phone = normalizeMobileNumberInput(customerPhone) || user.phone;
+      }
+    }
+
+    // Persist remembered customer details ONLY when explicitly requested AND permitted by consent/verification
+    const cookiePrefForOrder = getVisitorCookieConsentState(req, visitorId);
+    const cleanGuestEmail = validateOptionalEmail(String(rawCustomerEmail || '')).normalized;
+    let updatedRememberedProfile: RememberedCustomerProfileRecord | null = null;
+    if (rememberCheckoutDetails === true) {
+      if (session?.emailVerified && user) {
+        user.rememberCheckoutDetails = true;
+        updatedRememberedProfile = upsertRememberedProfileRecord({
+          ownerType: 'verified_email',
+          ownerKey: normalizeEmail(user.email),
+          fullName: customerName,
+          mobileNumber: customerPhone,
+          email: cleanGuestEmail || normalizeEmail(user.email),
+          deliveryAddress: deliveryAddress.formattedAddress || deliveryAddress.streetLocality,
+          lat: resolvedCustomerCoords?.lat,
+          lng: resolvedCustomerCoords?.lng,
+          verifiedEmail: true,
+          updateExistingAddress: Boolean(updateDefaultAddress) || !hasExistingSavedAddress,
+        });
+      }
+      if (visitorId && cookiePrefForOrder.accepted && cookiePrefForOrder.rememberCheckoutDetails) {
+        const visitorMem = upsertRememberedProfileRecord({
+          ownerType: 'visitor',
+          ownerKey: visitorId,
+          fullName: customerName,
+          mobileNumber: customerPhone,
+          email: cleanGuestEmail || (user?.email ? normalizeEmail(user.email) : ''),
+          deliveryAddress: deliveryAddress.formattedAddress || deliveryAddress.streetLocality,
+          lat: resolvedCustomerCoords?.lat,
+          lng: resolvedCustomerCoords?.lng,
+          verifiedEmail: Boolean(session?.emailVerified),
+          updateExistingAddress: Boolean(updateDefaultAddress) || !hasExistingSavedAddress,
+        });
+        if (!updatedRememberedProfile) {
+          updatedRememberedProfile = visitorMem;
+        }
+      }
     }
 
     db.orders.unshift(newOrder);
@@ -2578,6 +3392,7 @@ export function createFusionApp() {
       assignedWhatsappNumber,
       whatsappSlot: whatsappDispatch.slot,
       whatsappMessage,
+      rememberedProfile: updatedRememberedProfile,
       visitorId: !user ? visitorId : undefined,
       visitorToken: issuedVisitorToken,
       eligibility,
