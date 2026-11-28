@@ -843,20 +843,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                       ₹{totals.subtotal}
                     </span>
                   </div>
-                  <div className="flex justify-between">
-                    <span>Delivery Fee</span>
-                    <span className="font-semibold text-[#18110D] tabular-nums">
-                      {totals.deliveryFee === 0
-                        ? 'FREE'
-                        : `₹${totals.deliveryFee}`}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Taxes ({settings.taxRatePercent}%)</span>
-                    <span className="font-semibold text-[#18110D] tabular-nums">
-                      ₹{totals.tax}
-                    </span>
-                  </div>
                   <div className="flex justify-between items-baseline pt-2 border-t border-[#EFE8E1] text-sm font-extrabold text-[#18110D]">
                     <span>Total Payable</span>
                     <span className="text-base text-[#F26522] tabular-nums">

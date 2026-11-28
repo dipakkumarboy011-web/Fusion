@@ -1,6 +1,7 @@
 export type CategoryId =
   | 'all'
   | 'best-sellers'
+  | 'combo-offers'
   | 'chinese-veg'
   | 'chinese-non-veg'
   | 'rice-biryani'
@@ -56,6 +57,8 @@ export interface Dish {
   fullPrice?: number;
   halfLabel?: string;
   fullLabel?: string;
+  unitLabel?: string;
+  searchAliases?: string[];
   requiresPortionSelection?: boolean;
   isBestSeller?: boolean;
   bestSellerRank?: number;

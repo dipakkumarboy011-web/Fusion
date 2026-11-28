@@ -214,9 +214,22 @@ export const MenuProductCard: React.FC<MenuProductCardProps> = React.memo(
                     ₹{dish.halfPrice} <span className="text-[#8E7868] font-normal">/</span> ₹{dish.fullPrice}
                   </span>
                 )
+              ) : typeof dish.fullPrice === 'number' && typeof dish.halfPrice !== 'number' ? (
+                <span className="text-sm sm:text-base font-extrabold text-[#F26522]">
+                  <span className="text-[11px] font-semibold text-[#C8B6A6]">
+                    {dish.fullLabel || 'Full'} ·
+                  </span>{' '}
+                  ₹{computedUnitPrice}
+                </span>
               ) : (
                 <span className="text-sm sm:text-base font-extrabold text-[#F26522]">
                   ₹{computedUnitPrice}
+                  {dish.unitLabel && (
+                    <span className="text-[11px] font-medium text-[#C8B6A6]">
+                      {' '}
+                      {dish.unitLabel}
+                    </span>
+                  )}
                 </span>
               )}
             </div>

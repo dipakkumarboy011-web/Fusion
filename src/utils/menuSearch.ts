@@ -450,7 +450,8 @@ export function searchMenuDishes(
   }
 
   for (const dish of dishes) {
-    for (const rawWord of dish.name.split(/[^A-Za-z0-9]+/)) {
+    const combinedLabels = [dish.name, ...(dish.searchAliases || [])].join(' ');
+    for (const rawWord of combinedLabels.split(/[^A-Za-z0-9]+/)) {
       if (rawWord.length >= 3 && !/^\d+$/.test(rawWord)) {
         const lower = rawWord.toLowerCase();
         if (!vocabulary.has(lower)) vocabulary.set(lower, rawWord);
@@ -500,23 +501,39 @@ export function searchMenuDishes(
 
   for (const dish of dishes) {
     const normDishName = normalizeSearchText(dish.name);
+    const normAliases = (dish.searchAliases || [])
+      .map((a) => normalizeSearchText(a))
+      .filter(Boolean);
     const catName = categoryNameById.get(dish.categoryId) || '';
     const normCatName = normalizeSearchText(catName);
 
-    const dishWords = normDishName.split(' ').filter(Boolean);
+    const dishWords = Array.from(
+      new Set(
+        [normDishName, ...normAliases]
+          .join(' ')
+          .split(' ')
+          .filter(Boolean)
+      )
+    );
     const catWords = normCatName.split(' ').filter(Boolean);
 
     // Direct full-phrase boost
     let phraseBoost = 0;
     let isExactMatch = false;
 
-    if (normDishName === normalizedQuery) {
+    if (normDishName === normalizedQuery || normAliases.some((a) => a === normalizedQuery)) {
       phraseBoost = 400;
       isExactMatch = true;
-    } else if (normDishName.startsWith(normalizedQuery)) {
+    } else if (
+      normDishName.startsWith(normalizedQuery) ||
+      normAliases.some((a) => a.startsWith(normalizedQuery))
+    ) {
       phraseBoost = 240;
       isExactMatch = true;
-    } else if (normDishName.includes(normalizedQuery)) {
+    } else if (
+      normDishName.includes(normalizedQuery) ||
+      normAliases.some((a) => a.includes(normalizedQuery))
+    ) {
       phraseBoost = 160;
       isExactMatch = true;
     } else if (

@@ -223,6 +223,11 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
       ? normalizeWhatsAppNumber(process.env.FUSION_WHATSAPP_NUMBER)
       : '';
 
+  const needsZeroFeeUpgrade =
+    parsed.settings?.defaultDeliveryFee !== 0 ||
+    parsed.settings?.freeDeliveryThreshold !== 0 ||
+    parsed.settings?.taxRatePercent !== 0;
+
   const loadedDb: DatabaseSchema = {
     menuVersion: MENU_VERSION,
     users: (parsed.users || []).map((u) => normalizeUserRecord(u)),
@@ -243,11 +248,14 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
     restaurants: needsMenuUpgrade
       ? INITIAL_RESTAURANTS
       : parsed.restaurants && parsed.restaurants.length > 0
-        ? parsed.restaurants
+        ? parsed.restaurants.map((r) => ({ ...r, deliveryFee: 0 }))
         : INITIAL_RESTAURANTS,
     settings: {
       ...INITIAL_SETTINGS,
       ...(parsed.settings || {}),
+      defaultDeliveryFee: 0,
+      freeDeliveryThreshold: 0,
+      taxRatePercent: 0,
       deliveryDistanceConfig: normalizeDeliveryDistanceConfig(
         parsed.settings?.deliveryDistanceConfig
       ),
@@ -267,7 +275,7 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
 
   return {
     db: loadedDb,
-    changed: needsMenuUpgrade || needsAddressCleanup,
+    changed: needsMenuUpgrade || needsAddressCleanup || needsZeroFeeUpgrade,
   };
 }
 

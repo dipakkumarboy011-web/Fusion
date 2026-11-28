@@ -20,8 +20,10 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type {
+  CustomizationSelection,
   DeliveryDistanceRulesConfig,
   Dish,
+  DishPortion,
   OrderRecord,
   PaymentMethodType,
   SavedAddress,
@@ -29,6 +31,9 @@ import type {
 import { IMG_CHEESE_NAAN } from '../data/initialData.ts';
 import {
   buildWhatsAppClickToChatUrl,
+  calculateItemUnitPrice,
+  dishRequiresPortion,
+  formatCustomizationSummary,
   generateWhatsAppOrderMessage,
   parseDeliveryMinutes,
 } from '../utils/ordering.ts';
@@ -80,7 +85,11 @@ interface DirectOrderModalProps {
   onVisitorIdentityIssued?: (visitorId: string, visitorToken: string) => void;
   onSaveProfile: (profile: DirectCustomerProfile) => void;
   onOrderCreated: (order: OrderRecord) => void;
-  onAddToCart?: (dish: Dish, quantity: number) => void;
+  onAddToCart?: (
+    dish: Dish,
+    quantity: number,
+    customization?: CustomizationSelection
+  ) => void;
   onClose: () => void;
 }
 
@@ -115,6 +124,10 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
 }) => {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [activeDish, setActiveDish] = useState<Dish | null>(initialDish);
+  const [selectedPortion, setSelectedPortion] = useState<
+    DishPortion | undefined
+  >(() => (initialDish && dishRequiresPortion(initialDish) ? 'Half' : undefined));
+  const [extraCheese, setExtraCheese] = useState<boolean>(false);
   const [quantity, setQuantity] = useState<number>(1);
   const [extraItems, setExtraItems] = useState<{ dish: Dish; quantity: number }[]>([]);
   const [specialInstructions, setSpecialInstructions] = useState<string>('');
@@ -235,6 +248,10 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
     if (isOpen && initialDish) {
       setStep(1);
       setActiveDish(initialDish);
+      setSelectedPortion(
+        dishRequiresPortion(initialDish) ? 'Half' : undefined
+      );
+      setExtraCheese(false);
       setQuantity(1);
       setExtraItems([]);
       setSpecialInstructions('');
@@ -282,16 +299,41 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
 
   if (!isOpen || !activeDish) return null;
 
+  const mainHasPortions = dishRequiresPortion(activeDish);
+  const mainCustomization: CustomizationSelection = {
+    portion: mainHasPortions ? selectedPortion || 'Half' : undefined,
+    extraCheese: Boolean(
+      activeDish.customizationConfig?.allowExtraCheese && extraCheese
+    ),
+    selectedAddons: [],
+  };
+  const mainUnitPrice = calculateItemUnitPrice(activeDish, mainCustomization);
+  const mainSummary = formatCustomizationSummary(mainCustomization);
+
   const allOrderItems = [
     {
       dish: activeDish,
       quantity,
+      unitPrice: mainUnitPrice,
+      customization: mainCustomization,
+      customizationSummary: mainSummary,
     },
-    ...extraItems.filter((e) => e.dish.id !== activeDish.id && e.quantity > 0),
+    ...extraItems
+      .filter((e) => e.dish.id !== activeDish.id && e.quantity > 0)
+      .map((e) => ({
+        dish: e.dish,
+        quantity: e.quantity,
+        unitPrice: e.dish.price,
+        customization: {
+          extraCheese: false,
+          selectedAddons: [],
+        } as CustomizationSelection,
+        customizationSummary: '',
+      })),
   ];
 
   const totalAmount = allOrderItems.reduce(
-    (sum, i) => sum + i.dish.price * i.quantity,
+    (sum, i) => sum + i.unitPrice * i.quantity,
     0
   );
   const estimatedDeliveryMinutes = parseDeliveryMinutes(
@@ -308,7 +350,8 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
     items: allOrderItems.map((i) => ({
       name: i.dish.name,
       quantity: i.quantity,
-      unitPrice: i.dish.price,
+      unitPrice: i.unitPrice,
+      customizationSummary: i.customizationSummary,
     })),
     address: {
       label: 'Home',
@@ -494,6 +537,9 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
             isVeg: i.dish.isVeg,
             quantity: i.quantity,
             image: i.dish.image,
+            portion: i.customization.portion,
+            extraCheese: i.customization.extraCheese,
+            customizationSummary: i.customizationSummary,
           })),
           specialInstructions: specialInstructions.trim(),
           estimatedDeliveryMinutes,
@@ -850,6 +896,10 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
                             onClick={() => {
                               playOrderFeedbackTone('tap');
                               setActiveDish(d);
+                              setSelectedPortion(
+                                dishRequiresPortion(d) ? 'Half' : undefined
+                              );
+                              setExtraCheese(false);
                             }}
                             className={`flex items-center gap-2 px-3 py-2 rounded-2xl border text-left shrink-0 transition-all ${
                               selected
@@ -908,18 +958,109 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
                       {activeDish.name}
                     </h2>
 
-                    <div className="flex items-baseline justify-center sm:justify-start gap-2 pt-1">
+                    <div className="flex items-baseline justify-center sm:justify-start gap-2 pt-1 flex-wrap">
+                      {!mainHasPortions &&
+                        typeof activeDish.fullPrice === 'number' &&
+                        typeof activeDish.halfPrice !== 'number' && (
+                          <span className="text-xs font-bold text-[#E6D5C3]">
+                            {activeDish.fullLabel || 'Full'} ·
+                          </span>
+                        )}
                       <span className="font-mono text-2xl sm:text-3xl font-extrabold text-[#F26522]">
-                        ₹{activeDish.price * quantity}
+                        ₹{mainUnitPrice * quantity}
                       </span>
+                      {activeDish.unitLabel && (
+                        <span className="text-xs font-semibold text-[#C4B29F]">
+                          ({activeDish.unitLabel})
+                        </span>
+                      )}
                       {quantity > 1 && (
                         <span className="text-xs text-[#9E8A78] font-mono">
-                          (₹{activeDish.price} × {quantity})
+                          (₹{mainUnitPrice} × {quantity})
                         </span>
                       )}
                     </div>
                   </div>
                 </div>
+
+                {/* Half / Full Portion Selector (when dish supports Half & Full) */}
+                {mainHasPortions && (
+                  <div className="bg-[#1F1510] border border-[#38261C] rounded-3xl p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm font-bold text-white">
+                        Choose Portion Size
+                      </p>
+                      <span className="text-xs font-semibold text-[#F26522]">
+                        Required
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playOrderFeedbackTone('tap');
+                          setSelectedPortion('Half');
+                        }}
+                        className={`py-3 px-3 rounded-2xl border text-sm font-bold transition-all tabular-nums ${
+                          (selectedPortion || 'Half') === 'Half'
+                            ? 'bg-[#F26522] border-[#F26522] text-white shadow-md'
+                            : 'bg-[#120C09] border-[#422D21] text-[#D8C6B6] hover:border-[#6B4834]'
+                        }`}
+                      >
+                        {activeDish.halfLabel || 'Half'} · ₹{activeDish.halfPrice}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playOrderFeedbackTone('tap');
+                          setSelectedPortion('Full');
+                        }}
+                        className={`py-3 px-3 rounded-2xl border text-sm font-bold transition-all tabular-nums ${
+                          selectedPortion === 'Full'
+                            ? 'bg-[#F26522] border-[#F26522] text-white shadow-md'
+                            : 'bg-[#120C09] border-[#422D21] text-[#D8C6B6] hover:border-[#6B4834]'
+                        }`}
+                      >
+                        {activeDish.fullLabel || 'Full'} · ₹{activeDish.fullPrice}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Optional Extra Cheese Toggle (Rolls, Burgers, Pizza) */}
+                {activeDish.customizationConfig?.allowExtraCheese &&
+                  Boolean(activeDish.customizationConfig?.extraCheesePrice) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        playOrderFeedbackTone('tap');
+                        setExtraCheese((v) => !v);
+                      }}
+                      className={`w-full rounded-2xl border p-3.5 flex items-center justify-between transition-all ${
+                        extraCheese
+                          ? 'bg-[#F26522]/15 border-[#F26522] text-white'
+                          : 'bg-[#1F1510] border-[#38261C] text-[#D8C6B6] hover:border-[#52392B]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center ${
+                            extraCheese
+                              ? 'bg-[#F26522] border-[#F26522] text-white'
+                              : 'border-[#5C4335]'
+                          }`}
+                        >
+                          {extraCheese && <Check className="w-3.5 h-3.5" />}
+                        </span>
+                        <span className="text-sm font-bold">
+                          Add Extra Cheese
+                        </span>
+                      </div>
+                      <span className="text-sm font-extrabold text-[#F26522] tabular-nums">
+                        +₹{activeDish.customizationConfig.extraCheesePrice}
+                      </span>
+                    </button>
+                  )}
 
                 {/* ACCESSIBLE QUANTITY SELECTOR (+/-) */}
                 <div className="bg-[#1F1510] border border-[#38261C] rounded-3xl p-4 flex items-center justify-between gap-4">
@@ -1082,7 +1223,7 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        onAddToCart(activeDish, quantity);
+                        onAddToCart(activeDish, quantity, mainCustomization);
                         for (const extra of extraItems) {
                           if (extra.quantity > 0) {
                             onAddToCart(extra.dish, extra.quantity);
@@ -1622,11 +1763,16 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
                             {item.dish.name}
                           </h3>
                           <p className="text-xs text-[#6E5A4C] tabular-nums">
-                            Qty: {item.quantity} × ₹{item.dish.price}
+                            Qty: {item.quantity} × ₹{item.unitPrice}
                           </p>
+                          {item.customizationSummary && (
+                            <p className="text-[11px] text-[#8A7566] truncate">
+                              {item.customizationSummary}
+                            </p>
+                          )}
                         </div>
                         <div className="text-right font-bold text-sm text-[#18110D] tabular-nums">
-                          ₹{item.dish.price * item.quantity}
+                          ₹{item.unitPrice * item.quantity}
                         </div>
                       </div>
                     ))}
@@ -1738,7 +1884,8 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
                     items={allOrderItems.map((i) => ({
                       name: i.dish.name,
                       quantity: i.quantity,
-                      unitPrice: i.dish.price,
+                      unitPrice: i.unitPrice,
+                      customizationSummary: i.customizationSummary,
                     }))}
                     specialInstructions={specialInstructions}
                     upiId={upiId}

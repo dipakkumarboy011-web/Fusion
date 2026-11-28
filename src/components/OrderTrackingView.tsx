@@ -366,14 +366,6 @@ export const OrderTrackingView: React.FC<OrderTrackingViewProps> = ({
                   <span>Subtotal</span>
                   <span className="tabular-nums">₹{activeOrder.subtotal}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span>Delivery Charge</span>
-                  <span className="tabular-nums">₹{activeOrder.deliveryFee}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>GST &amp; Taxes</span>
-                  <span className="tabular-nums">₹{activeOrder.tax}</span>
-                </div>
                 <div className="flex justify-between text-sm font-bold text-white pt-1.5 border-t border-[#2C1E17]">
                   <span>Total ({activeOrder.paymentMethod})</span>
                   <span className="text-[#F26522] tabular-nums">

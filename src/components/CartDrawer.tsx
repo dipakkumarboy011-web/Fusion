@@ -6,7 +6,6 @@ import {
   Minus,
   ShoppingBag,
   ArrowRight,
-  Sparkles,
   History,
   Clock,
   CheckCircle2,
@@ -222,26 +221,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         {/* ==================== TAB 1: YOUR CART VIEW ==================== */}
         {currentTab === 'cart' ? (
           <>
-            {/* Free Delivery Progress Notice */}
-            {items.length > 0 && (
-              <div className="px-6 py-2.5 bg-[#FFF3EB] border-b border-[#F7DEC9] text-xs text-[#8C3B14] flex items-center gap-2">
-                <Sparkles className="w-3.5 h-3.5 text-[#F26522] shrink-0" />
-                {totals.amountToFreeDelivery > 0 ? (
-                  <span>
-                    Add{' '}
-                    <strong className="font-bold tabular-nums">
-                      ₹{totals.amountToFreeDelivery}
-                    </strong>{' '}
-                    more for <strong>FREE Delivery</strong>!
-                  </span>
-                ) : (
-                  <span className="font-semibold text-emerald-700">
-                    You unlocked FREE Delivery on this order!
-                  </span>
-                )}
-              </div>
-            )}
-
             {/* Cart Items List */}
             <div className="flex-1 overflow-y-auto px-6 py-4 divide-y divide-[#EAE0D7]">
               {items.length === 0 ? (
@@ -253,8 +232,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     Your cart is empty
                   </h3>
                   <p className="text-xs text-[#7D6859] mt-1 max-w-xs">
-                    Add signature Butter Chicken, Butter Paneer, or Extra Cheese
-                    Naan to begin your feast.
+                    Add signature Indian curries, Biryani, Rolls, or Combo Offers
+                    to begin your order.
                   </p>
                   <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
                     <button
@@ -378,25 +357,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     <span>Item Subtotal</span>
                     <span className="font-semibold text-[#18110D] tabular-nums">
                       ₹{totals.subtotal}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Delivery Partner Fee</span>
-                    <span className="font-semibold text-[#18110D] tabular-nums">
-                      {totals.deliveryFee === 0 ? (
-                        <span className="text-emerald-600">FREE</span>
-                      ) : (
-                        `₹${totals.deliveryFee}`
-                      )}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>
-                      Govt. Taxes &amp; Restaurant GST ({settings.taxRatePercent}
-                      %)
-                    </span>
-                    <span className="font-semibold text-[#18110D] tabular-nums">
-                      ₹{totals.tax}
                     </span>
                   </div>
                   <div className="pt-2.5 border-t border-[#EAE0D7] flex justify-between items-baseline text-base font-bold text-[#18110D]">

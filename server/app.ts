@@ -2231,22 +2231,11 @@ export function createFusionApp() {
       return;
     }
 
-    // Direct Order supports at most 1 main dish (+ optional Extra Cheese Naan upsell)
-    const isGenuineDirectOrder =
-      Boolean(isDirectOrder) &&
-      validatedOrderItems.length <= 2 &&
-      validatedOrderItems.filter((i) => i.dishId !== 'extra-cheese-naan').length <= 1;
-
-    const deliveryFee = isGenuineDirectOrder
-      ? 0
-      : subtotal >= db.settings.freeDeliveryThreshold
-      ? 0
-      : db.settings.defaultDeliveryFee;
-    const tax = isGenuineDirectOrder
-      ? 0
-      : Math.round((subtotal * db.settings.taxRatePercent) / 100);
+    // Delivery charges & taxes are permanently disabled — total equals food subtotal
+    const deliveryFee = 0;
+    const tax = 0;
     const discount = 0;
-    const total = subtotal + deliveryFee + tax - discount;
+    const total = Math.max(0, subtotal - discount);
 
     const isOnlineUpiPayment =
       paymentMethod === 'Online Payment (UPI)' ||

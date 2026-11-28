@@ -114,9 +114,9 @@ export interface CartCalculationResult {
 
 export function calculateCartTotals(
   items: CartItem[],
-  defaultDeliveryFee = 40,
-  freeDeliveryThreshold = 699,
-  taxRatePercent = 5,
+  _defaultDeliveryFee = 0,
+  _freeDeliveryThreshold = 0,
+  _taxRatePercent = 0,
   discountAmount = 0
 ): CartCalculationResult {
   const itemCount = items.reduce((acc, item) => acc + item.quantity, 0);
@@ -130,16 +130,14 @@ export function calculateCartTotals(
       tax: 0,
       discount: 0,
       total: 0,
-      amountToFreeDelivery: freeDeliveryThreshold,
+      amountToFreeDelivery: 0,
     };
   }
 
-  const deliveryFee = subtotal >= freeDeliveryThreshold ? 0 : defaultDeliveryFee;
-  const taxableAmount = Math.max(0, subtotal - discountAmount);
-  const tax = Math.round((taxableAmount * taxRatePercent) / 100);
+  const deliveryFee = 0;
+  const tax = 0;
   const discount = Math.min(subtotal, Math.max(0, Math.round(discountAmount)));
-  const total = Math.max(0, subtotal - discount + deliveryFee + tax);
-  const amountToFreeDelivery = Math.max(0, freeDeliveryThreshold - subtotal);
+  const total = Math.max(0, subtotal - discount);
 
   return {
     itemCount,
@@ -148,7 +146,7 @@ export function calculateCartTotals(
     tax,
     discount,
     total,
-    amountToFreeDelivery,
+    amountToFreeDelivery: 0,
   };
 }
 
@@ -398,17 +396,9 @@ export function generateWhatsAppOrderMessage(input: WhatsAppOrderMessageInput): 
   lines.push('');
   lines.push('ORDER SUMMARY');
   lines.push('');
-  if (input.deliveryFee > 0 || input.tax > 0 || (input.discount && input.discount > 0)) {
+  if (input.discount && input.discount > 0) {
     lines.push(`- Item Subtotal: ₹${input.subtotal}`);
-    if (input.deliveryFee > 0) {
-      lines.push(`- Delivery Fee: ₹${input.deliveryFee}`);
-    }
-    if (input.tax > 0) {
-      lines.push(`- Taxes: ₹${input.tax}`);
-    }
-    if (input.discount && input.discount > 0) {
-      lines.push(`- Discount: -₹${input.discount}`);
-    }
+    lines.push(`- Discount: -₹${input.discount}`);
   }
   lines.push(`- Total Food Amount: ₹${input.total}`);
 

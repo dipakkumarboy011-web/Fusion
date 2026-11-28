@@ -98,9 +98,9 @@ test('calculateCartTotals computes exact subtotal, delivery fee, tax, and total'
   const totals = calculateCartTotals(items, 40, 1000, 5, 0);
   assert.equal(totals.itemCount, 5);
   assert.equal(totals.subtotal, 905);
-  assert.equal(totals.deliveryFee, 40);
-  assert.equal(totals.tax, 45);
-  assert.equal(totals.total, 990);
+  assert.equal(totals.deliveryFee, 0);
+  assert.equal(totals.tax, 0);
+  assert.equal(totals.total, 905);
 });
 
 test('generateDirectWhatsAppMessage formats Hinglish direct order message dynamically', () => {
@@ -249,7 +249,7 @@ test('computeCustomerOrderStats derives favourite dishes strictly from real orde
   assert.equal(stats.favouriteDishes[0].totalQuantity, 2);
 });
 
-test('catalog contains all 19 categories, 170 unique dishes, 170 unique WebP images, and valid Best Seller links', async () => {
+test('catalog contains all 20 categories, 175 unique dishes, 175 unique WebP images, and valid Best Seller links', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const {
@@ -264,16 +264,16 @@ test('catalog contains all 19 categories, 170 unique dishes, 170 unique WebP ima
     formatCustomizationSummary,
   } = await import('./ordering.ts');
 
-  assert.equal(FOOD_CATEGORIES.length, 19);
-  assert.equal(INITIAL_DISHES.length, 170);
+  assert.equal(FOOD_CATEGORIES.length, 20);
+  assert.equal(INITIAL_DISHES.length, 175);
 
   const uniqueDishIds = new Set(INITIAL_DISHES.map((d) => d.id));
-  assert.equal(uniqueDishIds.size, 170, 'Every dish ID must be unique');
+  assert.equal(uniqueDishIds.size, 175, 'Every dish ID must be unique');
 
   const uniqueDishImages = new Set(INITIAL_DISHES.map((d) => d.image));
   assert.equal(
     uniqueDishImages.size,
-    170,
+    175,
     'Every dish must have its own distinct WebP food photograph'
   );
 
@@ -319,8 +319,8 @@ test('catalog contains all 19 categories, 170 unique dishes, 170 unique WebP ima
 
   // Verify Rolls (+₹20 cheese), Burgers (+₹20 cheese), Pizza (+₹30 cheese, +₹10 extra veg)
   const paneerRoll = INITIAL_DISHES.find((d) => d.id === 'paneer-roll')!;
-  assert.equal(calcPrice(paneerRoll, { extraCheese: false, selectedAddons: [] }), 80);
-  assert.equal(calcPrice(paneerRoll, { extraCheese: true, selectedAddons: [] }), 100);
+  assert.equal(calcPrice(paneerRoll, { extraCheese: false, selectedAddons: [] }), 70);
+  assert.equal(calcPrice(paneerRoll, { extraCheese: true, selectedAddons: [] }), 90);
 
   const vegPizza = INITIAL_DISHES.find((d) => d.id === 'veg-pizza')!;
   assert.equal(calcPrice(vegPizza, { extraCheese: false, selectedAddons: [] }), 140);
@@ -522,7 +522,153 @@ test('YouTube-style fuzzy & phonetic search ranks closest dishes at top for miss
   assert.ok(lolipop.results[0].dish.name.toLowerCase().includes('lollipop'));
 
   const pakora = searchMenuDishes('pakora', INITIAL_DISHES, FOOD_CATEGORIES);
-  assert.ok(pakora.results[0].dish.name.toLowerCase().includes('pakoda'));
+  assert.ok(pakora.results[0].dish.name.toLowerCase().includes('pakora'));
+});
+
+test('Master Menu & Price Audit: enforces all Section 22 prices, Combo Offers, Half/Full vs Full-only, Kadhi vs Kadai separation, and Roll cheese rules', async () => {
+  const { INITIAL_DISHES, BEST_SELLER_DISH_IDS } = await import('../data/initialData.ts');
+  const { dishRequiresPortion } = await import('./ordering.ts');
+
+  const byId = (id: string) => {
+    const found = INITIAL_DISHES.find((d) => d.id === id);
+    assert.ok(found, `Missing expected dish ID: ${id}`);
+    return found;
+  };
+
+  // 1. Combo Offers (all 6)
+  const combos = INITIAL_DISHES.filter((d) => d.categoryId === 'combo-offers');
+  assert.equal(combos.length, 6);
+  assert.deepEqual(
+    combos.map((c) => [c.name, c.price]),
+    [
+      ['Burger + French Fries + Cold Drink', 99],
+      ['Pizza + Cold Drink', 149],
+      ['Burger + Wrap/Roll + Cold Drink', 149],
+      ['Sandwich + Loaded Fries + Beverage', 99],
+      ['Noodles Combo', 120],
+      ['Fried Rice Combo', 120],
+    ]
+  );
+
+  // 2. Best Sellers (6 linked items)
+  assert.deepEqual(BEST_SELLER_DISH_IDS, [
+    'chicken-handi-biryani',
+    'special-chicken-lollipop',
+    'chicken-fry',
+    'chicken-pakoda',
+    'paneer-pakoda',
+    'chicken-biryani',
+  ]);
+  assert.equal(byId('chicken-handi-biryani').fullPrice, 139);
+  assert.equal(byId('chicken-handi-biryani').halfPrice, undefined);
+  assert.equal(byId('special-chicken-lollipop').name, 'Chicken Special Lollipop');
+  assert.equal(byId('special-chicken-lollipop').price, 200);
+  assert.equal(byId('chicken-fry').price, 50);
+  assert.equal(byId('chicken-fry').unitLabel, 'per piece');
+  assert.equal(byId('chicken-pakoda').name, 'Chicken Pakora');
+  assert.equal(byId('chicken-pakoda').price, 180);
+  assert.equal(byId('paneer-pakoda').name, 'Paneer Pakora');
+  assert.equal(byId('paneer-pakoda').price, 140);
+  assert.equal(byId('chicken-biryani').halfPrice, 80);
+  assert.equal(byId('chicken-biryani').fullPrice, 130);
+
+  // 3. Kadhi vs Kadai separation
+  assert.equal(byId('paneer-kadhi').halfPrice, 90);
+  assert.equal(byId('paneer-kadhi').fullPrice, 160);
+  assert.equal(byId('paneer-kadhai').halfPrice, 120);
+  assert.equal(byId('paneer-kadhai').fullPrice, 200);
+
+  assert.equal(byId('chicken-kadhi').halfPrice, 80);
+  assert.equal(byId('chicken-kadhi').fullPrice, 150);
+  assert.equal(byId('chicken-kadhai').halfPrice, 120);
+  assert.equal(byId('chicken-kadhai').fullPrice, 220);
+
+  assert.equal(byId('mutton-kadhi').halfPrice, 160);
+  assert.equal(byId('mutton-kadhi').fullPrice, 300);
+  assert.equal(byId('mutton-kadhai').halfPrice, 200);
+  assert.equal(byId('mutton-kadhai').fullPrice, 380);
+
+  // 4. Special Soup & Salad items
+  assert.equal(byId('cheese-hot-and-sour-soup').price, 70);
+  assert.equal(byId('chicken-hot-and-sour-soup').price, 100);
+  assert.equal(byId('green-garden-salad').price, 70);
+
+  // 5. Lollipop vs Chilli Lollipop separation + Handi Biryani + Chicken Dehati + Leg Chilli
+  assert.equal(byId('chicken-chilli-lollipop').halfPrice, 100);
+  assert.equal(byId('chicken-chilli-lollipop').fullPrice, 190);
+  assert.equal(byId('special-chicken-handi-biryani').fullPrice, 149);
+  assert.equal(byId('special-chicken-handi-biryani').halfPrice, undefined);
+  assert.equal(byId('chicken-dehati').halfLabel, 'Half (500g)');
+  assert.equal(byId('chicken-dehati').halfPrice, 250);
+  assert.equal(byId('chicken-dehati').fullLabel, 'Full (1kg)');
+  assert.equal(byId('chicken-dehati').fullPrice, 400);
+  assert.equal(byId('leg-chilli').halfLabel, 'Half (2 Pcs)');
+  assert.equal(byId('leg-chilli').halfPrice, 90);
+  assert.equal(byId('leg-chilli').fullLabel, 'Full (4 Pcs)');
+  assert.equal(byId('leg-chilli').fullPrice, 180);
+
+  // 6. Full-only Indian Veg, Indian Non-Veg, & Pulao/Biryani items (no invented Half prices)
+  for (const fullOnlyId of [
+    'kaju-paneer',
+    'malai-kofta',
+    'paneer-kofta',
+    'shahi-paneer',
+    'paneer-korma',
+    'paneer-shahi-korma',
+    'mixed-veg',
+    'mushroom-kadhai',
+    'mushroom-handi',
+    'aloo-jeera',
+    'chicken-korma',
+    'plain-pulao',
+    'chicken-pulao',
+    'paneer-pulao',
+    'kaju-pulao',
+    'chicken-handi-biryani',
+    'special-chicken-handi-biryani',
+    'veg-biryani',
+  ]) {
+    const item = byId(fullOnlyId);
+    assert.equal(item.halfPrice, undefined, `${fullOnlyId} must not invent Half price`);
+    assert.equal(typeof item.fullPrice, 'number', `${fullOnlyId} must preserve Full price`);
+    assert.equal(item.price, item.fullPrice);
+    assert.equal(dishRequiresPortion(item), false);
+  }
+
+  // 7. Dal items are single price only
+  for (const [dalId, dalPrice] of [
+    ['dal-fry', 60],
+    ['plain-dal', 40],
+    ['dal-tadka', 70],
+    ['dal-makhani', 80],
+  ] as const) {
+    const dal = byId(dalId);
+    assert.equal(dal.price, dalPrice);
+    assert.equal(dal.halfPrice, undefined);
+    assert.equal(dal.fullPrice, undefined);
+  }
+
+  // 8. Rolls: 9 rolls have +₹20 optional cheese; प्यूजन स्पेशल रोल (₹100) has NO cheese option
+  const fusionRoll = byId('fusion-special-roll');
+  assert.equal(fusionRoll.name, 'प्यूजन स्पेशल रोल');
+  assert.equal(fusionRoll.price, 100);
+  assert.equal(fusionRoll.customizationConfig.allowExtraCheese, false);
+
+  for (const rollId of [
+    'veg-roll',
+    'paneer-roll',
+    'paneer-spring-roll',
+    'chicken-roll',
+    'chicken-spring-roll',
+    'chicken-roll-double-egg',
+    'mixed-roll',
+    'egg-roll',
+    'egg-roll-double-egg',
+  ]) {
+    const roll = byId(rollId);
+    assert.equal(roll.customizationConfig.allowExtraCheese, true);
+    assert.equal(roll.customizationConfig.extraCheesePrice, 20);
+  }
 });
 
 test('Smart Delivery Distance & Minimum Order rules pass all exact pricing, distance, and upgrade scenarios', async () => {
@@ -760,10 +906,10 @@ test('generateWhatsAppOrderMessage formats Cash on Delivery (COD) professionally
     deliveryDistanceKm: 1.4,
     specialInstructions: 'Less spicy',
     subtotal: 696,
-    deliveryFee: 25,
-    tax: 35,
+    deliveryFee: 0,
+    tax: 0,
     discount: 0,
-    total: 756,
+    total: 696,
     paymentMethod: 'Cash on Delivery',
     // 2026-11-27 10:30:00 UTC = 2026-11-27 04:00 PM IST
     orderDate: '2026-11-27T10:30:00.000Z',
@@ -791,7 +937,9 @@ test('generateWhatsAppOrderMessage formats Cash on Delivery (COD) professionally
   );
   assert.ok(codMessage.includes('- Extra Cheese Naan × 2 – ₹198'));
   assert.ok(codMessage.includes('ORDER SUMMARY'));
-  assert.ok(codMessage.includes('- Total Food Amount: ₹756'));
+  assert.ok(codMessage.includes('- Total Food Amount: ₹696'));
+  assert.equal(codMessage.includes('Delivery Fee'), false);
+  assert.equal(codMessage.includes('Taxes'), false);
   assert.ok(codMessage.includes('DELIVERY ADDRESS'));
   assert.ok(
     codMessage.includes('House 14, Station Road, Kuchaikote, Bihar 841501')

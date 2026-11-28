@@ -411,10 +411,12 @@ describe('Fusion Restaurant Privacy, No-Admin Lockdown, Isolation & 72h Retentio
 
     assert.equal(tamperedOrder.status, 201);
     const created = tamperedOrder.json.order;
-    // Full Paneer Manchurian is ₹180 -> 2x = ₹360 subtotal + fee/tax
+    // Full Paneer Manchurian is ₹180 -> 2x = ₹360 subtotal with ₹0 delivery fee & ₹0 tax
     assert.equal(created.items[0].unitPrice, 180);
     assert.equal(created.subtotal, 360);
-    assert.ok(created.total > 360);
+    assert.equal(created.deliveryFee, 0);
+    assert.equal(created.tax, 0);
+    assert.equal(created.total, 360);
     assert.equal(created.paymentStatus, 'Pending Collection');
     assert.equal(created.paymentVerificationStatus, 'Awaiting Payment Screenshot');
     assert.ok(

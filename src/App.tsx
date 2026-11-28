@@ -1072,6 +1072,13 @@ export default function App() {
     ).filter((d): d is Dish => Boolean(d));
   }, [dishes]);
 
+  // Dedicated Combo Offers (6 promotional combinations)
+  const comboOfferDishes = useMemo(() => {
+    return dishes.filter(
+      (d) => d.categoryId === 'combo-offers' && d.available && (!vegOnly || d.isVeg)
+    );
+  }, [dishes, vegOnly]);
+
   // Filtered Dishes across all 19 categories + Best Sellers + live search
   // Global YouTube-style fuzzy & phonetic search for instant autocomplete suggestions
   const globalSearchOutput = useMemo(() => {
@@ -1152,12 +1159,13 @@ export default function App() {
       return [];
     }
     return categories
+      .filter((cat) => !(activeView === 'home' && cat.id === 'combo-offers'))
       .map((cat) => ({
         category: cat,
         items: filteredDishes.filter((d) => d.categoryId === cat.id),
       }))
       .filter((section) => section.items.length > 0);
-  }, [categories, filteredDishes, selectedCategory, searchQuery]);
+  }, [categories, filteredDishes, selectedCategory, searchQuery, activeView]);
 
   const displayAddressLabel =
     savedDirectProfile.addressText ||
@@ -1898,6 +1906,11 @@ export default function App() {
                                         {typeof dish.halfPrice === 'number' &&
                                         typeof dish.fullPrice === 'number'
                                           ? `₹${dish.halfPrice} / ₹${dish.fullPrice}`
+                                          : typeof dish.fullPrice === 'number' &&
+                                            typeof dish.halfPrice !== 'number'
+                                          ? `${dish.fullLabel || 'Full'} · ₹${dish.fullPrice}`
+                                          : dish.unitLabel
+                                          ? `₹${dish.price} ${dish.unitLabel}`
                                           : `₹${dish.price}`}
                                       </span>
                                     </button>
@@ -2055,7 +2068,61 @@ export default function App() {
                   </section>
                 )}
 
-              {/* COMPLETE FUSION FOOD MENU — 19 CATEGORIES, STRICTLY 2 CARDS PER ROW */}
+              {/* COMBO OFFERS — DEDICATED 6-ITEM PROMOTIONAL VALUE SECTION */}
+              {activeView === 'home' &&
+                !searchQuery.trim() &&
+                selectedCategory === 'all' &&
+                comboOfferDishes.length > 0 && (
+                  <section
+                    id="combo-offers-section"
+                    className="max-w-6xl mx-auto px-3 sm:px-6 pt-2"
+                  >
+                    <div className="flex items-end justify-between gap-3 mb-4 sm:mb-5">
+                      <div>
+                        <span className="text-[11px] font-mono uppercase tracking-[0.18em] text-[#F26522] font-bold block mb-1">
+                          Value Meal Combinations
+                        </span>
+                        <h2 className="font-serif-display text-2xl sm:text-3xl font-bold text-white tracking-tight">
+                          Combo Offers
+                        </h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategory('combo-offers');
+                          const el = document.getElementById(
+                            'featured-menu-section'
+                          );
+                          el?.scrollIntoView({ behavior: 'smooth' });
+                        }}
+                        className="text-xs font-semibold text-[#F26522] hover:text-[#FF7E40] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      >
+                        <span>View Combos</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div
+                      data-testid="combo-offers-grid"
+                      className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:gap-5"
+                    >
+                      {comboOfferDishes.map((dish, idx) => (
+                        <MenuProductCard
+                          key={dish.id}
+                          dish={dish}
+                          cartItems={cartItems}
+                          priority={idx < 2}
+                          isRestaurantOpen={isRestaurantOpen}
+                          onAddToCart={handleAddToCart}
+                          onUpdateCartQuantity={handleUpdateCartQuantity}
+                          onDirectOrder={(d) => handleOpenDirectOrder(d)}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+              {/* COMPLETE FUSION FOOD MENU — ALL CATEGORIES, STRICTLY 2 CARDS PER ROW */}
               <section
                 id="featured-menu-section"
                 className="max-w-6xl mx-auto px-3 sm:px-6 pt-2"
@@ -2108,7 +2175,7 @@ export default function App() {
                             setActiveSearchBox(null);
                           }
                         }}
-                        placeholder="Search 170+ dishes..."
+                        placeholder="Search 175+ dishes..."
                         aria-label="Search menu items"
                         className="w-full pl-8 pr-7 py-2 rounded-xl bg-[#160F0B] border border-[#2E2018] focus:border-[#F26522] text-xs sm:text-sm text-white placeholder-[#8A7566] focus:outline-none transition-colors"
                       />
@@ -2185,6 +2252,11 @@ export default function App() {
                                       {typeof dish.halfPrice === 'number' &&
                                       typeof dish.fullPrice === 'number'
                                         ? `₹${dish.halfPrice}/₹${dish.fullPrice}`
+                                        : typeof dish.fullPrice === 'number' &&
+                                          typeof dish.halfPrice !== 'number'
+                                        ? `${dish.fullLabel || 'Full'} · ₹${dish.fullPrice}`
+                                        : dish.unitLabel
+                                        ? `₹${dish.price} ${dish.unitLabel}`
                                         : `₹${dish.price}`}
                                     </span>
                                   </button>
@@ -2878,8 +2950,8 @@ export default function App() {
             void saveOrderToFirestore(activeFbUid, newOrder).catch(() => {});
           }
         }}
-        onAddToCart={(dish, qty) => {
-          handleAddToCart(dish, qty);
+        onAddToCart={(dish, qty, custom) => {
+          handleAddToCart(dish, qty, custom);
         }}
         onClose={() =>
           setDirectOrderState((prev) => ({ ...prev, isOpen: false }))

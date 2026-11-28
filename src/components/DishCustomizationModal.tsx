@@ -138,9 +138,21 @@ export const DishCustomizationModal: React.FC<DishCustomizationModalProps> = ({
               </h2>
             </div>
             <div className="text-right shrink-0">
+              {!hasPortions &&
+                typeof dish.fullPrice === 'number' &&
+                typeof dish.halfPrice !== 'number' && (
+                  <span className="block text-[11px] font-semibold text-[#E6D5C3]">
+                    {dish.fullLabel || 'Full'} only
+                  </span>
+                )}
               <span className="text-2xl font-bold text-[#F26522] tabular-nums">
                 ₹{unitPrice}
               </span>
+              {dish.unitLabel && (
+                <span className="block text-[11px] font-medium text-[#E6D5C3]">
+                  {dish.unitLabel}
+                </span>
+              )}
             </div>
           </div>
         </div>
