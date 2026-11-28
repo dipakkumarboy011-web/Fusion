@@ -41,8 +41,8 @@ export const INITIAL_SETTINGS: FusionSettings = {
   upiId: '8678819788@okbizaxis',
   isAcceptingOrders: true,
   supportEmail: 'care@fusionfood.in',
-  supportPhone: '+91 80 4568 2200',
-  kitchenAddress: '100 Feet Road, Indiranagar, Bengaluru, Karnataka 560038',
+  supportPhone: '+91 96642 53541',
+  kitchenAddress: 'Fusion Restaurant, Main Market, Kuchaikote Bazaar, Gopalganj, Bihar 841501',
 };
 
 export const BEST_SELLER_DISH_IDS: string[] = [

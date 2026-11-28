@@ -58,6 +58,7 @@ import {
   createOAuthStateToken,
   createRateLimiter,
   createSignedVisitorToken,
+  getSigningSecret,
   normalizeEmail,
   sanitizeUserForClient,
   timingSafeCompareStrings,

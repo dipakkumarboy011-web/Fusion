@@ -20,9 +20,11 @@ import {
   Plus,
   Minus,
   Crosshair,
+  Store,
 } from 'lucide-react';
 import {
   MAP_TILE_SIZE as TILE_SIZE,
+  RESTAURANT_ORIGIN_COORDINATES,
   detectDeliveryLocation,
   isGoogleMapsLinkOrCoords,
   isValidGpsCoordinates,
@@ -375,6 +377,11 @@ const InteractiveTileMapCanvas: React.FC<{
     };
   };
 
+  const restaurantScreenPos = projectLatLng(
+    RESTAURANT_ORIGIN_COORDINATES.lat,
+    RESTAURANT_ORIGIN_COORDINATES.lng
+  );
+
   const gpsScreenPos =
     currentGpsLocation &&
     isValidGpsCoordinates(currentGpsLocation.lat, currentGpsLocation.lng)
@@ -556,6 +563,28 @@ const InteractiveTileMapCanvas: React.FC<{
           >
             Tap anywhere on map to place delivery pin
           </span>
+        </div>
+      )}
+
+      {/* Fixed Restaurant Kitchen Origin Marker (Amber Store Pin - Admin Location) */}
+      {restaurantScreenPos && (
+        <div
+          data-testid="map-restaurant-kitchen-pin"
+          title="Fusion Restaurant (Kitchen Location / एडमिन की दुकान)"
+          style={{
+            left: `${restaurantScreenPos.left}px`,
+            top: `${restaurantScreenPos.top}px`,
+          }}
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-full z-15 flex flex-col items-center"
+        >
+          <span className="px-1.5 py-0.5 rounded bg-[#18110D]/90 text-amber-300 border border-amber-500/50 text-[9px] font-extrabold whitespace-nowrap shadow-md mb-0.5 flex items-center gap-1">
+            <Store className="w-2.5 h-2.5 text-amber-400" />
+            <span>Kitchen (Kuchaikote)</span>
+          </span>
+          <div className="w-6 h-6 rounded-full bg-amber-500 border-2 border-white shadow-lg flex items-center justify-center text-[#18110D]">
+            <Store className="w-3.5 h-3.5" />
+          </div>
+          <div className="w-1.5 h-2 bg-amber-500 -mt-0.5" />
         </div>
       )}
 
@@ -1194,6 +1223,56 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
         </button>
       </div>
 
+      {/* DUAL LOCATION CLARITY CARD (Distinctly separates Admin/Restaurant Kitchen vs Customer Delivery Destination) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+        <div
+          className={`p-2.5 rounded-xl border ${
+            isLight
+              ? 'bg-amber-50/90 border-amber-300/80 text-[#18110D]'
+              : 'bg-amber-500/10 border-amber-500/30 text-[#F9F4EF]'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 font-extrabold text-amber-700 dark:text-amber-400">
+            <Store className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span>रेस्टोरेंट की लोकेशन / Store Location (एडमिन)</span>
+          </div>
+          <p className="text-[11px] mt-1 leading-snug font-semibold text-[#5A3816] dark:text-[#E6D5C3]">
+            {RESTAURANT_ORIGIN_COORDINATES.address}
+          </p>
+          <span className="text-[10px] text-amber-700 dark:text-amber-300 font-bold block mt-0.5">
+            ✓ खाना इसी किचन से तैयार होकर निकलेगा
+          </span>
+        </div>
+
+        <div
+          className={`p-2.5 rounded-xl border ${
+            isLight
+              ? 'bg-emerald-50/90 border-emerald-300/80 text-[#18110D]'
+              : 'bg-emerald-500/10 border-emerald-500/30 text-[#F9F4EF]'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 font-extrabold text-emerald-700 dark:text-emerald-400">
+            <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            <span>आपकी डिलीवरी लोकेशन / Your Delivery Location</span>
+          </div>
+          <p className="text-[11px] mt-1 leading-snug font-bold text-emerald-950 dark:text-white">
+            {pickedMeta?.formattedAddress ||
+              (hasPickedPin
+                ? `GPS (${customerSelectedDeliveryLocation.lat.toFixed(5)}, ${customerSelectedDeliveryLocation.lng.toFixed(5)})`
+                : 'मैप पर चुनें या "Use My Current Location" दबाएं')}
+          </p>
+          {liveDistance.distanceKm !== null ? (
+            <span className="text-[10px] text-emerald-700 dark:text-emerald-300 font-bold block mt-0.5">
+              रेस्टोरेंट से दूरी: {formatDistanceKm(liveDistance.distanceKm)}
+            </span>
+          ) : (
+            <span className="text-[10px] text-[#7D6859] block mt-0.5">
+              सटीक दूरी के लिए मैप पर अपनी लोकेशन सेट करें
+            </span>
+          )}
+        </div>
+      </div>
+
       {useInteractiveTileFallback ? (
         <div className="space-y-2.5">
           <FallbackPlacesSearch
@@ -1280,6 +1359,22 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
                 coords={customerSelectedDeliveryLocation}
                 trigger={panTrigger}
               />
+              {/* Restaurant Kitchen Origin Marker (Admin Location - Always clearly labeled) */}
+              <AdvancedMarker
+                position={{
+                  lat: RESTAURANT_ORIGIN_COORDINATES.lat,
+                  lng: RESTAURANT_ORIGIN_COORDINATES.lng,
+                }}
+                title="Fusion Restaurant (Kitchen / Admin Location) — H85J+MF6, Kuchaikote, Bihar"
+              >
+                <div className="flex flex-col items-center pointer-events-none drop-shadow-md">
+                  <span className="px-1.5 py-0.5 rounded bg-[#18110D]/95 text-amber-300 border border-amber-500/50 text-[9px] font-extrabold whitespace-nowrap shadow-md mb-0.5 flex items-center gap-1">
+                    <Store className="w-2.5 h-2.5 text-amber-400" />
+                    <span>Kitchen / Store</span>
+                  </span>
+                  <Pin background="#F59E0B" borderColor="#FFFFFF" glyphColor="#18110D" />
+                </div>
+              </AdvancedMarker>
               {/* Customer Current GPS Location Marker (Blue Pulsing Dot — strictly separate from Restaurant Origin & Delivery Pin) */}
               {customerCurrentGPSLocation &&
                 isValidGpsCoordinates(

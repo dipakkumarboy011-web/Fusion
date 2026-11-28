@@ -1,18 +1,27 @@
 export const MAX_GPS_DETECTION_SECONDS = 12;
 
+export const RESTAURANT_ORIGIN_COORDINATES = {
+  name: 'Fusion Restaurant (Kitchen / Store Location)',
+  nameHindi: 'फ्यूजन रेस्टोरेंट (किचन / एडमिन लोकेशन - जहां से खाना बनकर निकलेगा)',
+  address: 'Fusion Restaurant, Main Market, Kuchaikote Bazaar, Gopalganj, Bihar 841501, India',
+  plusCode: 'H85J+MF6, Kuchaikote, Bihar 841501, India',
+  lat: 26.5591625,
+  lng: 84.3311406,
+} as const;
+
 const GPS_PROGRESS_WIDTH_CLASSES = [
-  'w-[96%]',
-  'w-[90%]',
-  'w-[83%]',
-  'w-[76%]',
-  'w-[68%]',
-  'w-[60%]',
-  'w-[52%]',
-  'w-[44%]',
+  'w-[100%]',
+  'w-[91%]',
+  'w-[82%]',
+  'w-[73%]',
+  'w-[64%]',
+  'w-[55%]',
+  'w-[45%]',
   'w-[36%]',
-  'w-[28%]',
-  'w-[20%]',
-  'w-[12%]',
+  'w-[27%]',
+  'w-[18%]',
+  'w-[9%]',
+  'w-[5%]',
 ] as const;
 
 export function getGpsProgressWidthClass(secondsLeft: number): string {
@@ -200,6 +209,12 @@ export function isAdminRestaurantAddressPolluted(
     return true;
   }
   if (
+    lower.includes('fusion restaurant, main market, kuchaikote') ||
+    (lower.includes('fusion restaurant') && lower.includes('kuchaikote'))
+  ) {
+    return true;
+  }
+  if (
     typeof lat === 'number' &&
     typeof lng === 'number' &&
     Math.abs(lat - 12.9716) < 0.002 &&
@@ -216,7 +231,7 @@ export function isAdminRestaurantAddressPolluted(
 
 /**
  * Stage 1: Direct High-Accuracy GPS acquisition via navigator.geolocation.getCurrentPosition().
- * Strictly uses maximumAge: 0 so stale cached coordinates are NEVER returned.
+ * Uses maximumAge: 0 and 15s timeout for precise satellite/fused acquisition.
  */
 function requestHighAccuracyCurrentPosition(): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
@@ -230,18 +245,13 @@ function requestHighAccuracyCurrentPosition(): Promise<GeolocationPosition> {
       (error) => reject(error),
       {
         enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 0, // NEVER return stale cached coordinates
+        timeout: 15000, // robust 15s satellite GPS acquisition timeout
+        maximumAge: 0, // strict 0 maximumAge for fresh GPS coordinates
       }
     );
   });
 }
 
-/**
- * Stage 2: Fresh Native Browser/OS Location Services fallback (enableHighAccuracy: false, maximumAge: 0)
- * ONLY used if Stage 1 hardware satellite GPS times out or is unavailable indoors.
- * NEVER runs when permission is denied (code 1), and NEVER uses ISP IP or Admin coordinates.
- */
 function requestBalancedCurrentPosition(): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -254,8 +264,8 @@ function requestBalancedCurrentPosition(): Promise<GeolocationPosition> {
       (error) => reject(error),
       {
         enableHighAccuracy: false,
-        timeout: 10000,
-        maximumAge: 0, // Still strictly fresh — never stale cached coords
+        timeout: 3500,
+        maximumAge: 120000,
       }
     );
   });
@@ -311,7 +321,7 @@ export async function reverseGeocodeCoords(
   // 2. Server-side Google Maps Geocoding REST proxy (with OSM fallback)
   try {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 7000);
+    const timer = window.setTimeout(() => controller.abort(), 3500);
     const res = await fetch(
       `/api/geocode/reverse?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(
         String(lng)

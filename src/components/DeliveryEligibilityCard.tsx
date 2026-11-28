@@ -7,6 +7,7 @@ import {
   RefreshCw,
   ChevronDown,
   ChevronUp,
+  Store,
 } from 'lucide-react';
 import {
   evaluateDeliveryEligibility,
@@ -15,6 +16,7 @@ import {
   type DeliveryDistanceConfig,
   type DeliveryEligibilityResult,
 } from '../utils/deliveryRules.ts';
+import { RESTAURANT_ORIGIN_COORDINATES } from '../utils/gpsLocation.ts';
 
 export interface DeliveryCheckResponse extends DeliveryEligibilityResult {
   distanceSource: string | null;
@@ -321,6 +323,26 @@ export const DeliveryEligibilityCard: React.FC<
         {/* Expandable Details Drawer (Compact 2x2 grid + status notes on demand) */}
         {expanded && (
           <div className="mt-2 pt-2 border-t border-[#E6DCD3]/80 space-y-2">
+            {/* Explicit Dispatch Origin vs Delivery Destination Strip */}
+            <div
+              className={`p-2 rounded-lg border text-[11px] space-y-1 ${
+                isLight
+                  ? 'bg-[#FDF9F5] border-[#EADFD4] text-[#18110D]'
+                  : 'bg-[#18100C] border-[#38271E] text-[#F9F4EF]'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-bold text-amber-700 dark:text-amber-400">
+                <Store className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                <span>From Kitchen (Admin): Kuchaikote Bazaar, Gopalganj</span>
+              </div>
+              <div className="flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                <MapPin className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                <span className="truncate">
+                  To: {cleanAddress || (hasValidCoords ? `GPS (${lat!.toFixed(4)}, ${lng!.toFixed(4)})` : 'Your Delivery Location')}
+                </span>
+              </div>
+            </div>
+
             <div className="grid grid-cols-2 gap-1.5 text-[11px]">
               <div
                 className={`rounded-lg px-2.5 py-1.5 border ${
@@ -575,6 +597,26 @@ export const DeliveryEligibilityCard: React.FC<
             Location Needed
           </span>
         )}
+      </div>
+
+      {/* Explicit Dispatch Origin vs Delivery Destination Strip */}
+      <div
+        className={`p-2 rounded-xl border text-[11px] space-y-1 ${
+          isLight
+            ? 'bg-[#FDF9F5] border-[#EADFD4] text-[#18110D]'
+            : 'bg-[#18100C] border-[#38271E] text-[#F9F4EF]'
+        }`}
+      >
+        <div className="flex items-center gap-1.5 font-bold text-amber-700 dark:text-amber-400">
+          <Store className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+          <span>From Kitchen (Admin): Kuchaikote Bazaar, Gopalganj</span>
+        </div>
+        <div className="flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+          <MapPin className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+          <span className="truncate">
+            To: {cleanAddress || (hasValidCoords ? `GPS (${lat!.toFixed(4)}, ${lng!.toFixed(4)})` : 'Your Delivery Location')}
+          </span>
+        </div>
       </div>
 
       {/* 4 Compact Tabular Metrics */}

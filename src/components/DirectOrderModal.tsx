@@ -18,6 +18,7 @@ import {
   CreditCard,
   Edit3,
   ExternalLink,
+  Store,
 } from 'lucide-react';
 import type {
   CustomizationSelection,
@@ -40,6 +41,7 @@ import {
 import { playOrderFeedbackTone } from '../utils/accessibilityAudio.ts';
 import {
   MAX_GPS_DETECTION_SECONDS,
+  RESTAURANT_ORIGIN_COORDINATES,
   detectDeliveryLocation,
   getGpsProgressWidthClass,
   isAdminRestaurantAddressPolluted,
@@ -53,6 +55,7 @@ import {
 } from './DeliveryEligibilityCard.tsx';
 import { UpiPaymentFlow } from './UpiPaymentFlow.tsx';
 import { GoogleMapLocationPicker } from './GoogleMapLocationPicker.tsx';
+import { formatDistanceKm } from '../utils/deliveryRules.ts';
 import {
   ValidationReminderModal,
   type ValidationReminderState,
@@ -496,12 +499,10 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
       return null;
     }
     if (isSubmitting) return null;
-    if (overridePaymentMethod === 'Cash on Delivery' && submittedOrder) {
-      return submittedOrder.order;
-    }
-    if (overridePaymentMethod !== 'Cash on Delivery' && upiCreatedOrder) {
-      return upiCreatedOrder;
-    }
+
+    // Fresh unique submission key on each order attempt to prevent stale cache lock
+    const freshSubmissionKey = `dir_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    setClientOrderKey(freshSubmissionKey);
 
     setStep3Error(null);
     setIsSubmitting(true);
@@ -529,7 +530,7 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
           customerName: cleanName,
           customerPhone: effectiveCustomerPhone,
           addressText: cleanAddr,
-          clientOrderKey: `${clientOrderKey}_${overridePaymentMethod}`,
+          clientOrderKey: `${freshSubmissionKey}_${overridePaymentMethod}`,
           paymentMethod: overridePaymentMethod,
           items: allOrderItems.map((i) => ({
             dishId: i.dish.id,
@@ -576,16 +577,27 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
       }
 
       if (overridePaymentMethod === 'Cash on Delivery') {
+        const directUrl =
+          data.whatsappUrl ||
+          buildWhatsAppClickToChatUrl(
+            whatsappNumber,
+            data.whatsappMessage || previewWhatsAppMessage
+          );
         setSubmittedOrder({
           order: data.order,
-          whatsappUrl:
-            data.whatsappUrl ||
-            buildWhatsAppClickToChatUrl(
-              whatsappNumber,
-              data.whatsappMessage || previewWhatsAppMessage
-            ),
+          whatsappUrl: directUrl,
           whatsappMessage: data.whatsappMessage || previewWhatsAppMessage,
         });
+
+        // IMMEDIATELY OPEN / REDIRECT TO WHATSAPP ON PLACE ORDER!
+        try {
+          const win = window.open(directUrl, '_blank');
+          if (!win || win.closed || typeof win.closed === 'undefined') {
+            window.location.href = directUrl;
+          }
+        } catch {
+          window.location.href = directUrl;
+        }
       } else {
         setUpiCreatedOrder(data.order);
       }
@@ -643,16 +655,27 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
       return;
     }
     if (!locationConfirmed) {
-      setStep2Error('Please confirm your delivery location before continuing.');
-      setStep(2);
-      setValidationReminder({
-        kind: 'location',
-        title: 'Confirm Delivery Location',
-        message: 'Please confirm your delivery location before continuing.',
-        actionLabel: 'Confirm Location',
-        onAction: () => confirmDirectLocationQuick(),
-      });
-      return;
+      if (detectedCoords.lat || deliveryCheck?.resolvedCoords || cleanAddr.length >= 3) {
+        const resolved =
+          detectedCoords.lat && detectedCoords.lng
+            ? { lat: detectedCoords.lat, lng: detectedCoords.lng }
+            : deliveryCheck?.resolvedCoords;
+        if (resolved) {
+          setDetectedCoords(resolved);
+        }
+        setLocationConfirmed(true);
+      } else {
+        setStep2Error('Please confirm your delivery location before continuing.');
+        setStep(2);
+        setValidationReminder({
+          kind: 'location',
+          title: 'Confirm Delivery Location',
+          message: 'Please confirm your delivery location before continuing.',
+          actionLabel: 'Confirm Location',
+          onAction: () => confirmDirectLocationQuick(),
+        });
+        return;
+      }
     }
     if (deliveryCheck && !deliveryCheck.eligible) {
       setStep2Error(deliveryCheck.messageEn);
@@ -1261,6 +1284,41 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
                     {step2Error}
                   </div>
                 )}
+
+                {/* Clearly separates Store/Kitchen Origin from Customer Destination */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/35 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold text-amber-400">
+                      <Store className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>रेस्टोरेंट की लोकेशन / Kitchen Location (एडमिन)</span>
+                    </div>
+                    <p className="text-[11px] text-[#E6D5C3] leading-snug">
+                      {RESTAURANT_ORIGIN_COORDINATES.address}
+                    </p>
+                    <span className="text-[10px] text-amber-300/90 font-medium block">
+                      ✓ खाना इसी एडमिन लोकेशन से तैयार होकर निकलेगा
+                    </span>
+                  </div>
+
+                  <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/35 space-y-1">
+                    <div className="flex items-center gap-1.5 font-bold text-emerald-400">
+                      <MapPin className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>आपकी डिलीवरी लोकेशन / Your Delivery Address</span>
+                    </div>
+                    <p className="text-[11px] text-white font-semibold leading-snug">
+                      {addressText.trim() || 'नीचे अपनी लोकेशन चुनें या GPS दबाएं'}
+                    </p>
+                    {deliveryCheck?.distanceKm !== null && deliveryCheck?.distanceKm !== undefined ? (
+                      <span className="text-[10px] text-emerald-300 font-bold block">
+                        किचन से दूरी: {formatDistanceKm(deliveryCheck.distanceKm)}
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-[#A89382] block">
+                        मैप पर अपनी सटीक डिलीवरी लोकेशन सेट करें
+                      </span>
+                    )}
+                  </div>
+                </div>
 
                 {/* 1. CUSTOMER NAME */}
                 <div className="bg-[#1F1510] border border-[#38261C] rounded-3xl p-4 space-y-2.5">
@@ -1966,38 +2024,42 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
                           <div className="flex items-center gap-2 text-[#18110D]">
                             <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                             <span className="text-sm font-bold">
-                              Order #{submittedOrder.order.id} Placed
+                              Order #{submittedOrder.order.id} Placed!
                             </span>
                           </div>
                           <span className="text-xs font-bold text-[#F26522]">
                             Cash on Delivery
                           </span>
                         </div>
-                        <p className="text-xs text-[#5C493C]">
-                          Tap below to send your complete order details on WhatsApp.
+                        <p className="text-xs text-emerald-800 font-semibold">
+                          ✓ आपका ऑर्डर दर्ज हो गया है और व्हाट्सएप पर भेजा जा रहा है।
                         </p>
                       </div>
 
-                      {isRestaurantOpen ? (
+                      <div className="flex flex-col gap-2.5">
                         <a
                           href={liveWhatsAppClickUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="w-full py-3.5 px-5 rounded-full bg-[#F26522] hover:bg-[#E04F16] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md transition-colors"
+                          className="w-full py-3.5 px-5 rounded-full bg-[#25D366] hover:bg-[#20BD5A] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md transition-colors"
                         >
                           <MessageSquare className="w-4 h-4 shrink-0" />
-                          <span>Continue to WhatsApp</span>
+                          <span>व्हाट्सएप दोबारा खोलें / Re-open WhatsApp</span>
                         </a>
-                      ) : (
+
                         <button
                           type="button"
-                          disabled
-                          className="w-full py-3.5 px-5 rounded-full bg-[#E6DCD3] text-[#8A7566] font-bold text-sm flex items-center justify-center gap-2 cursor-not-allowed"
+                          onClick={() => {
+                            setSubmittedOrder(null);
+                            setClientOrderKey(`dir_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`);
+                            setStep(1);
+                          }}
+                          className="w-full py-2.5 px-4 rounded-xl bg-[#F4ECE4] hover:bg-[#EAE0D6] text-[#18110D] font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
                         >
-                          <MessageSquare className="w-4 h-4 shrink-0" />
-                          <span>Ordering Closed (Opens 10:00 AM IST)</span>
+                          <Plus className="w-3.5 h-3.5 text-[#F26522]" />
+                          <span>Order Another Dish · दूसरा डिश ऑर्डर करें</span>
                         </button>
-                      )}
+                      </div>
 
                       <div className="flex items-center justify-between text-xs text-[#7D6859]">
                         <span>Pay ₹{totalAmount} upon delivery.</span>

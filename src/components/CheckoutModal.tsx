@@ -14,6 +14,8 @@ import {
   Navigation,
   Edit3,
   Loader2,
+  Store,
+  Plus,
 } from 'lucide-react';
 import type {
   CartItem,
@@ -40,6 +42,7 @@ import {
 } from '../utils/customerMemory.ts';
 import {
   MAX_GPS_DETECTION_SECONDS,
+  RESTAURANT_ORIGIN_COORDINATES,
   detectDeliveryLocation,
   getGpsProgressWidthClass,
   isAdminRestaurantAddressPolluted,
@@ -552,23 +555,27 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return false;
     }
     if (!locationConfirmed) {
-      setError('Please confirm your delivery location before continuing.');
-      setIsEditingAddress(true);
-      setCheckoutStep(1);
-      setValidationReminder({
-        kind: 'location',
-        title: 'Confirm Delivery Location',
-        message: 'Please confirm your delivery location before continuing.',
-        actionLabel: 'Confirm Location',
-        onAction: () => {
-          if (activeCoords) {
-            handleConfirmLocationSelection(effectiveAddress, activeCoords);
-          } else {
-            focusInputById('checkout-address-text');
-          }
-        },
-      });
-      return false;
+      if (activeCoords || effectiveAddress.length >= 3) {
+        setLocationConfirmed(true);
+      } else {
+        setError('Please enter your delivery address.');
+        setIsEditingAddress(true);
+        setCheckoutStep(1);
+        setValidationReminder({
+          kind: 'location',
+          title: 'Confirm Delivery Location',
+          message: 'Please confirm your delivery location before continuing.',
+          actionLabel: 'Confirm Location',
+          onAction: () => {
+            if (activeCoords) {
+              handleConfirmLocationSelection(effectiveAddress, activeCoords);
+            } else {
+              focusInputById('checkout-address-text');
+            }
+          },
+        });
+        return false;
+      }
     }
     if (checkingDelivery) {
       setError('Checking delivery range for your address. Please wait a moment.');
@@ -630,6 +637,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
 
     setSubmitting(true);
+    const freshSubmissionKey = `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    setClientOrderKey(freshSubmissionKey);
+
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -656,7 +666,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           customerEmail: effectiveEmail,
           rememberCheckoutDetails: shouldPersistMemory,
           updateDefaultAddress: shouldUpdateDefault,
-          clientOrderKey: `${clientOrderKey}_${overridePaymentMethod}`,
+          clientOrderKey: `${freshSubmissionKey}_${overridePaymentMethod}`,
           addressId:
             !isAddressModifiedFromSaved || shouldUpdateDefault
               ? validInitialSelectedAddress?.id
@@ -752,6 +762,21 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     const saved = await submitOrderToBackend('Cash on Delivery');
     if (saved) {
       setCreatedOrder(saved);
+      // DIRECT REDIRECT TO WHATSAPP ON PLACE ORDER!
+      const directUrl =
+        saved.whatsappUrl ||
+        buildWhatsAppClickToChatUrl(
+          effectiveAdminNumber,
+          saved.whatsappMessage || codWhatsappMessage
+        );
+      try {
+        const win = window.open(directUrl, '_blank');
+        if (!win || win.closed || typeof win.closed === 'undefined') {
+          window.location.href = directUrl;
+        }
+      } catch {
+        window.location.href = directUrl;
+      }
     }
   };
 
@@ -1161,11 +1186,37 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 {!isEditingAddress && locationConfirmed && effectiveAddress ? (
                   <div
                     data-testid="checkout-reused-address-card"
-                    className="rounded-xl bg-[#FAF6F2] border border-[#E6DCD3] p-3.5 space-y-1"
+                    className="rounded-xl bg-[#FAF6F2] border border-[#E6DCD3] p-3.5 space-y-2.5"
                   >
-                    <p className="text-sm font-semibold text-[#18110D] leading-snug">
-                      {effectiveAddress}
-                    </p>
+                    {/* Explicit Dual Location Clarity Box: Admin Store vs Customer Delivery */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                      <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[#18110D]">
+                        <div className="flex items-center gap-1.5 font-extrabold text-amber-800">
+                          <Store className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>Store / Kitchen Location (Admin)</span>
+                        </div>
+                        <p className="text-[11px] mt-1 text-[#5A3816] font-medium leading-snug">
+                          {RESTAURANT_ORIGIN_COORDINATES.address}
+                        </p>
+                        <span className="text-[10px] text-amber-700 font-bold block mt-0.5">
+                          ✓ खाना इसी किचन से तैयार होकर निकलेगा (Dispatch Kitchen)
+                        </span>
+                      </div>
+
+                      <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[#18110D]">
+                        <div className="flex items-center gap-1.5 font-extrabold text-emerald-800">
+                          <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span>Your Delivery Destination (Customer)</span>
+                        </div>
+                        <p className="text-[11px] mt-1 font-bold text-emerald-950 leading-snug">
+                          {effectiveAddress}
+                        </p>
+                        <span className="text-[10px] text-emerald-700 font-bold block mt-0.5">
+                          ✓ खाना आपके इस पते पर पहुँचेगा (Customer Delivery)
+                        </span>
+                      </div>
+                    </div>
+
                     <p className="text-xs text-[#6E5A4C]">
                       Using your confirmed delivery location. Click "Edit Address" only if you want to change it.
                     </p>
@@ -1715,22 +1766,40 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           Cash on Delivery
                         </span>
                       </div>
-                      <p className="text-sm text-[#18110D] font-medium">
-                        Your order details are ready. Tap below to send your order on WhatsApp.
+                      <p className="text-xs text-emerald-800 font-semibold">
+                        ✓ आपका ऑर्डर दर्ज हो गया है और व्हाट्सएप पर भेजा जा चुका है।
                       </p>
                     </div>
 
                     {isRestaurantOpen ? (
-                      <a
-                        href={codWhatsappUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        data-testid="cod-continue-whatsapp-btn"
-                        className="w-full py-3.5 px-5 rounded-full bg-[#F26522] hover:bg-[#E04F16] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md transition-colors"
-                      >
-                        <MessageSquare className="w-4 h-4 shrink-0" />
-                        <span>Continue to WhatsApp</span>
-                      </a>
+                      <div className="flex flex-col gap-2.5">
+                        <a
+                          href={codWhatsappUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid="cod-continue-whatsapp-btn"
+                          className="w-full py-3.5 px-5 rounded-full bg-[#25D366] hover:bg-[#20BD5A] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md transition-colors"
+                        >
+                          <MessageSquare className="w-4 h-4 shrink-0" />
+                          <span>व्हाट्सएप दोबारा खोलें / Re-open WhatsApp</span>
+                        </a>
+
+                        <button
+                          type="button"
+                          data-testid="checkout-order-another-btn"
+                          onClick={() => {
+                            setCreatedOrder(null);
+                            setClientOrderKey(
+                              `chk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+                            );
+                            setCheckoutStep(1);
+                          }}
+                          className="w-full py-2.5 px-4 rounded-xl bg-[#F4ECE4] hover:bg-[#EAE0D6] text-[#18110D] font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Plus className="w-3.5 h-3.5 text-[#F26522]" />
+                          <span>Order More Items · दूसरा ऑर्डर करें</span>
+                        </button>
+                      </div>
                     ) : (
                       <button
                         type="button"
