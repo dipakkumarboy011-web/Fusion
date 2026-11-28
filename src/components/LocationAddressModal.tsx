@@ -437,6 +437,12 @@ export const LocationAddressModal: React.FC<LocationAddressModalProps> = ({
     }
   }, [user]);
 
+  useEffect(() => {
+    if (isOpen && !hasSelectedCoords) {
+      void handleUseCurrentLocation();
+    }
+  }, [isOpen, hasSelectedCoords]);
+
   // Automatically calculate road distance from Fusion Restaurant (Kuchaikote) whenever coordinates are detected or picked
   useEffect(() => {
     if (!isOpen || !hasPickedCoords) return;

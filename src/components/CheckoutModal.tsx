@@ -1774,8 +1774,48 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-emerald-800 font-semibold">
-                        ✓ आपका ऑर्डर दर्ज हो गया है और व्हाट्सएप पर भेजा जा चुका है।
+                        ✓ Your order has been placed and sent to WhatsApp.
                       </p>
+                    </div>
+
+                    {/* My Location Section */}
+                    <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-emerald-900 flex items-center gap-1.5">
+                          <MapPin className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>My Location</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsEditingAddress((prev) => !prev)}
+                          className="text-xs font-bold text-emerald-700 hover:underline inline-flex items-center gap-1"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>{isEditingAddress ? 'Done' : 'Edit Location'}</span>
+                        </button>
+                      </div>
+                      <p className="text-xs text-[#18110D] font-semibold leading-snug">
+                        {effectiveAddress || 'No delivery address specified'}
+                      </p>
+                      {isEditingAddress && (
+                        <div className="space-y-2 pt-2 border-t border-emerald-200">
+                          <input
+                            type="text"
+                            value={customerDeliveryAddress}
+                            onChange={(e) => setCustomerDeliveryAddress(e.target.value)}
+                            placeholder="Enter new delivery address or landmark"
+                            className="w-full px-3 py-2 rounded-xl bg-white border border-emerald-300 text-xs text-[#18110D] focus:outline-none focus:border-emerald-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleQuickGps()}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1"
+                          >
+                            <Navigation className="w-3 h-3" />
+                            <span>Re-detect GPS Location</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {isRestaurantOpen ? (
@@ -1788,7 +1828,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           className="w-full py-3.5 px-5 rounded-full bg-[#25D366] hover:bg-[#20BD5A] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md transition-colors"
                         >
                           <MessageSquare className="w-4 h-4 shrink-0" />
-                          <span>व्हाट्सएप दोबारा खोलें / Re-open WhatsApp</span>
+                          <span>Re-open WhatsApp</span>
                         </a>
 
                         <button
@@ -1804,7 +1844,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           className="w-full py-2.5 px-4 rounded-xl bg-[#F4ECE4] hover:bg-[#EAE0D6] text-[#18110D] font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
                         >
                           <Plus className="w-3.5 h-3.5 text-[#F26522]" />
-                          <span>Order More Items · दूसरा ऑर्डर करें</span>
+                          <span>Order More Items</span>
                         </button>
                       </div>
                     ) : (
