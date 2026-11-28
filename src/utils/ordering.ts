@@ -506,6 +506,38 @@ export function buildWhatsAppApiSendUrl(
   return `https://api.whatsapp.com/send?phone=${digitsOnly}&text=${encodedMessage}`;
 }
 
+export const OFFICIAL_PRIMARY_WHATSAPP_NUMBER = '919664253541';
+export const OFFICIAL_SECONDARY_WHATSAPP_NUMBER = '918678819788';
+
+/**
+ * Alternates consecutive customer orders evenly between the primary restaurant
+ * WhatsApp number (919664253541) and the secondary WhatsApp number (+91 86788 19788).
+ */
+export function selectNextAlternatingWhatsAppNumber(
+  sequenceIndex: number,
+  primaryRaw: string = OFFICIAL_PRIMARY_WHATSAPP_NUMBER,
+  secondaryRaw: string = OFFICIAL_SECONDARY_WHATSAPP_NUMBER
+): {
+  whatsappNumber: string;
+  nextSequenceIndex: number;
+  slot: 'primary' | 'secondary';
+} {
+  const primary =
+    normalizeWhatsAppNumber(primaryRaw) || OFFICIAL_PRIMARY_WHATSAPP_NUMBER;
+  const secondary =
+    normalizeWhatsAppNumber(secondaryRaw) || OFFICIAL_SECONDARY_WHATSAPP_NUMBER;
+  const safeIndex =
+    Number.isFinite(sequenceIndex) && sequenceIndex >= 0
+      ? Math.floor(sequenceIndex)
+      : 0;
+  const usePrimary = safeIndex % 2 === 0;
+  return {
+    whatsappNumber: usePrimary ? primary : secondary,
+    nextSequenceIndex: safeIndex + 1,
+    slot: usePrimary ? 'primary' : 'secondary',
+  };
+}
+
 export interface AddressValidationResult {
   valid: boolean;
   errors: Record<string, string>;

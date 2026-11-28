@@ -17,13 +17,20 @@ import {
   CheckCircle2,
   ExternalLink,
   Route,
+  Plus,
+  Minus,
+  Crosshair,
 } from 'lucide-react';
 import {
+  MAP_TILE_SIZE as TILE_SIZE,
   detectDeliveryLocation,
   isGoogleMapsLinkOrCoords,
   isValidGpsCoordinates,
+  latLngToWorldPx,
+  offsetLatLngByScreenDelta,
   resolveGoogleMapsLink,
   reverseGeocodeCoords,
+  worldPxToLatLng,
   type GpsCoordinatePoint,
 } from '../utils/gpsLocation.ts';
 import {
@@ -79,6 +86,582 @@ interface PlaceSuggestionItem {
 // Neutral district-level center (Gopalganj, Bihar) — never exposes the private restaurant origin pin
 const DEFAULT_REGION_CENTER = { lat: 26.467, lng: 84.44 };
 
+interface SearchCandidateResult {
+  lat: number;
+  lng: number;
+  formattedAddress: string;
+  streetLocality?: string;
+  city?: string;
+  pinCode?: string;
+}
+
+const FallbackPlacesSearch: React.FC<{
+  onPlaceSelected: (loc: PickedGoogleLocation) => void;
+  onLinkStatus?: (msg: string, isError?: boolean) => void;
+  theme?: 'dark' | 'light';
+}> = ({ onPlaceSelected, onLinkStatus, theme = 'dark' }) => {
+  const [query, setQuery] = useState('');
+  const [suggestions, setSuggestions] = useState<SearchCandidateResult[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [resolvingLink, setResolvingLink] = useState(false);
+  const suppressNextSearchRef = useRef(false);
+
+  const isLink = isGoogleMapsLinkOrCoords(query);
+
+  useEffect(() => {
+    if (suppressNextSearchRef.current) {
+      suppressNextSearchRef.current = false;
+      setSuggestions([]);
+      return;
+    }
+    const trimmed = query.trim();
+    if (isLink || trimmed.length < 3) {
+      setSuggestions([]);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        setLoading(true);
+        const res = await fetch(
+          `/api/geocode/search?q=${encodeURIComponent(trimmed)}`,
+          { signal: controller.signal }
+        );
+        if (!res.ok) {
+          setSuggestions([]);
+          return;
+        }
+        const data = (await res.json()) as { results?: SearchCandidateResult[] };
+        setSuggestions(Array.isArray(data.results) ? data.results : []);
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          setSuggestions([]);
+        }
+      } finally {
+        setLoading(false);
+      }
+    }, 300);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, isLink]);
+
+  const handleResolveLink = async () => {
+    if (!query.trim()) return;
+    setResolvingLink(true);
+    onLinkStatus?.('Reading exact location from Google Maps link...', false);
+    const resolved = await resolveGoogleMapsLink(query.trim());
+    setResolvingLink(false);
+    if (resolved.ok) {
+      suppressNextSearchRef.current = true;
+      setSuggestions([]);
+      setQuery(resolved.formattedAddress);
+      onPlaceSelected({
+        lat: resolved.lat,
+        lng: resolved.lng,
+        formattedAddress: resolved.formattedAddress,
+        streetLocality: resolved.streetLocality,
+        city: resolved.city,
+        pinCode: resolved.pinCode,
+      });
+      onLinkStatus?.(`Map pin locked: ${resolved.formattedAddress}`, false);
+    } else {
+      onLinkStatus?.(
+        resolved.errorMessage || 'Could not resolve that Google Maps link.',
+        true
+      );
+    }
+  };
+
+  const handleSelectCandidate = (candidate: SearchCandidateResult) => {
+    suppressNextSearchRef.current = true;
+    setSuggestions([]);
+    setQuery(candidate.formattedAddress);
+    onPlaceSelected({
+      lat: candidate.lat,
+      lng: candidate.lng,
+      formattedAddress: candidate.formattedAddress,
+      streetLocality: candidate.streetLocality,
+      city: candidate.city,
+      pinCode: candidate.pinCode,
+    });
+    onLinkStatus?.(`Pinned on Map: ${candidate.formattedAddress}`, false);
+  };
+
+  return (
+    <div className="relative">
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1 flex items-center">
+          {isLink ? (
+            <Link2 className="w-4 h-4 text-emerald-400 absolute left-3 pointer-events-none" />
+          ) : (
+            <Search className="w-4 h-4 text-[#F26522] absolute left-3 pointer-events-none" />
+          )}
+          <input
+            type="text"
+            data-testid="map-search-input"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                if (isLink) {
+                  void handleResolveLink();
+                } else if (suggestions.length > 0) {
+                  handleSelectCandidate(suggestions[0]);
+                }
+              }
+            }}
+            placeholder="Search area/landmark or paste Google Maps link..."
+            className={`w-full pl-9 pr-3 py-2 rounded-xl border text-xs focus:outline-none focus:border-[#F26522] ${
+              theme === 'light'
+                ? 'bg-white border-[#DFD3C8] text-[#18110D] placeholder-[#8A7566]'
+                : 'bg-[#140E0B] border-[#3B2A1F] text-white placeholder-[#8A7566]'
+            }`}
+          />
+          {loading && !isLink && (
+            <Loader2 className="w-3.5 h-3.5 text-[#F26522] animate-spin absolute right-3" />
+          )}
+        </div>
+
+        {isLink && (
+          <button
+            type="button"
+            disabled={resolvingLink}
+            onClick={() => void handleResolveLink()}
+            className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shrink-0 inline-flex items-center gap-1"
+          >
+            {resolvingLink ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            )}
+            <span>Use Link</span>
+          </button>
+        )}
+      </div>
+
+      {suggestions.length > 0 && (
+        <ul
+          className={`absolute left-0 right-0 top-full mt-1 z-40 rounded-xl border shadow-xl divide-y max-h-48 overflow-y-auto ${
+            theme === 'light'
+              ? 'bg-white border-[#E6DCD3] divide-[#F0E8E0]'
+              : 'bg-[#1E1510] border-[#3E2B20] divide-[#2C1F18]'
+          }`}
+        >
+          {suggestions.map((s, idx) => (
+            <li key={`${s.lat}-${s.lng}-${idx}`}>
+              <button
+                type="button"
+                onClick={() => handleSelectCandidate(s)}
+                className={`w-full px-3.5 py-2.5 text-left text-xs flex items-start gap-2 transition-colors ${
+                  theme === 'light'
+                    ? 'text-[#18110D] hover:bg-[#FAF6F2]'
+                    : 'text-[#F9F4EF] hover:bg-[#2B1E17]'
+                }`}
+              >
+                <MapPin className="w-3.5 h-3.5 text-[#F26522] shrink-0 mt-0.5" />
+                <span className="line-clamp-2">{s.formattedAddress}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
+
+const InteractiveTileMapCanvas: React.FC<{
+  selectedCoords: { lat: number; lng: number };
+  hasPickedPin: boolean;
+  currentGpsLocation: GpsCoordinatePoint | null;
+  panTrigger: number;
+  heightClass: string;
+  isLight: boolean;
+  onPinCommit: (lat: number, lng: number) => void;
+}> = ({
+  selectedCoords,
+  hasPickedPin,
+  currentGpsLocation,
+  panTrigger,
+  heightClass,
+  isLight,
+  onPinCommit,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [viewportSize, setViewportSize] = useState({ width: 480, height: 220 });
+  const [zoom, setZoom] = useState<number>(hasPickedPin ? 16 : 12);
+  const [viewCenter, setViewCenter] = useState<{ lat: number; lng: number }>(
+    selectedCoords
+  );
+  const [draggingPinCoords, setDraggingPinCoords] = useState<{
+    lat: number;
+    lng: number;
+  } | null>(null);
+
+  const panDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startLat: number;
+    startLng: number;
+    moved: boolean;
+  } | null>(null);
+
+  const pinDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startLat: number;
+    startLng: number;
+    moved: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportSize({ width: rect.width, height: rect.height });
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (panTrigger === 0 || pinDragRef.current || panDragRef.current) return;
+    setViewCenter({ lat: selectedCoords.lat, lng: selectedCoords.lng });
+    setZoom((prev) => (prev < 15 ? 16 : prev));
+  }, [panTrigger, selectedCoords.lat, selectedCoords.lng]);
+
+  const activePinCoords = draggingPinCoords || selectedCoords;
+  const centerWorld = latLngToWorldPx(viewCenter.lat, viewCenter.lng, zoom);
+  const topLeftWorldX = centerWorld.x - viewportSize.width / 2;
+  const topLeftWorldY = centerWorld.y - viewportSize.height / 2;
+
+  const numTiles = Math.pow(2, zoom);
+  const minTileX = Math.floor(topLeftWorldX / TILE_SIZE);
+  const maxTileX = Math.floor((topLeftWorldX + viewportSize.width) / TILE_SIZE);
+  const minTileY = Math.floor(topLeftWorldY / TILE_SIZE);
+  const maxTileY = Math.floor((topLeftWorldY + viewportSize.height) / TILE_SIZE);
+
+  const tiles: { key: string; url: string; left: number; top: number }[] = [];
+  for (let ty = minTileY; ty <= maxTileY; ty++) {
+    if (ty < 0 || ty >= numTiles) continue;
+    for (let tx = minTileX; tx <= maxTileX; tx++) {
+      const wrappedTx = ((tx % numTiles) + numTiles) % numTiles;
+      tiles.push({
+        key: `${zoom}-${tx}-${ty}`,
+        url: `https://tile.openstreetmap.org/${zoom}/${wrappedTx}/${ty}.png`,
+        left: tx * TILE_SIZE - topLeftWorldX,
+        top: ty * TILE_SIZE - topLeftWorldY,
+      });
+    }
+  }
+
+  const projectLatLng = (lat: number, lng: number) => {
+    const wp = latLngToWorldPx(lat, lng, zoom);
+    return {
+      left: wp.x - topLeftWorldX,
+      top: wp.y - topLeftWorldY,
+    };
+  };
+
+  const gpsScreenPos =
+    currentGpsLocation &&
+    isValidGpsCoordinates(currentGpsLocation.lat, currentGpsLocation.lng)
+      ? projectLatLng(currentGpsLocation.lat, currentGpsLocation.lng)
+      : null;
+
+  const pinScreenPos = hasPickedPin
+    ? projectLatLng(activePinCoords.lat, activePinCoords.lng)
+    : null;
+
+  const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || pinDragRef.current) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    panDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startLat: viewCenter.lat,
+      startLng: viewCenter.lng,
+      moved: false,
+    };
+  };
+
+  const handleSurfacePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) > 4) {
+      drag.moved = true;
+    }
+    if (drag.moved) {
+      const nextCenter = offsetLatLngByScreenDelta(
+        drag.startLat,
+        drag.startLng,
+        -dx,
+        -dy,
+        zoom
+      );
+      setViewCenter(nextCenter);
+    }
+  };
+
+  const handleSurfacePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    panDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore if already released
+    }
+    if (!drag.moved && containerRef.current) {
+      const rect = containerRef.current.getBoundingClientRect();
+      const liveCenterWorld = latLngToWorldPx(viewCenter.lat, viewCenter.lng, zoom);
+      const liveTopLeftX = liveCenterWorld.x - rect.width / 2;
+      const liveTopLeftY = liveCenterWorld.y - rect.height / 2;
+      const clickPxX = liveTopLeftX + (e.clientX - rect.left);
+      const clickPxY = liveTopLeftY + (e.clientY - rect.top);
+      const picked = worldPxToLatLng(clickPxX, clickPxY, zoom);
+      onPinCommit(picked.lat, picked.lng);
+    }
+  };
+
+  const handlePinPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    pinDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startLat: selectedCoords.lat,
+      startLng: selectedCoords.lng,
+      moved: false,
+    };
+  };
+
+  const handlePinPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = pinDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) > 2) {
+      drag.moved = true;
+    }
+    const nextCoords = offsetLatLngByScreenDelta(
+      drag.startLat,
+      drag.startLng,
+      dx,
+      dy,
+      zoom
+    );
+    setDraggingPinCoords(nextCoords);
+  };
+
+  const handlePinPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = pinDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    pinDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    const finalCoords = offsetLatLngByScreenDelta(
+      drag.startLat,
+      drag.startLng,
+      dx,
+      dy,
+      zoom
+    );
+    setDraggingPinCoords(null);
+    if (drag.moved) {
+      onPinCommit(finalCoords.lat, finalCoords.lng);
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      data-testid="interactive-osm-map"
+      onPointerDown={handleSurfacePointerDown}
+      onPointerMove={handleSurfacePointerMove}
+      onPointerUp={handleSurfacePointerUp}
+      onPointerCancel={() => {
+        panDragRef.current = null;
+      }}
+      className={`w-full ${heightClass} rounded-xl overflow-hidden border relative touch-none select-none cursor-crosshair ${
+        isLight
+          ? 'border-[#E6DCD3] bg-[#EAE4DC]'
+          : 'border-[#38271E] bg-[#1E1A17]'
+      }`}
+    >
+      {/* Subtle coordinate grid backdrop underneath tiles */}
+      <div
+        className="pointer-events-none absolute inset-0 opacity-20"
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, rgba(120,100,80,0.25) 1px, transparent 1px), linear-gradient(to bottom, rgba(120,100,80,0.25) 1px, transparent 1px)',
+          backgroundSize: '32px 32px',
+        }}
+      />
+
+      {/* OpenStreetMap Slippy Tiles */}
+      {tiles.map((tile) => (
+        <img
+          key={tile.key}
+          src={tile.url}
+          alt=""
+          draggable={false}
+          loading="eager"
+          onError={(e) => {
+            e.currentTarget.style.opacity = '0';
+          }}
+          style={{
+            position: 'absolute',
+            left: `${tile.left}px`,
+            top: `${tile.top}px`,
+            width: `${TILE_SIZE}px`,
+            height: `${TILE_SIZE}px`,
+          }}
+          className="pointer-events-none max-w-none"
+        />
+      ))}
+
+      {!hasPickedPin && (
+        <div className="pointer-events-none absolute top-2 left-2 right-12 z-20 flex justify-center">
+          <span
+            className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold shadow-md ${
+              isLight
+                ? 'bg-white/95 border-[#E6DCD3] text-[#18110D]'
+                : 'bg-[#140E0B]/90 border-[#F26522]/50 text-[#F9F4EF]'
+            }`}
+          >
+            Tap anywhere on map to place delivery pin
+          </span>
+        </div>
+      )}
+
+      {/* Blue Pulsing Current GPS Location Dot */}
+      {gpsScreenPos && (
+        <div
+          data-testid="map-gps-blue-dot"
+          title="Your Current GPS Location"
+          style={{
+            left: `${gpsScreenPos.left}px`,
+            top: `${gpsScreenPos.top}px`,
+          }}
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-10 flex items-center justify-center"
+        >
+          <span className="absolute w-7 h-7 rounded-full bg-sky-500/35 animate-ping" />
+          <span className="relative w-3.5 h-3.5 rounded-full bg-sky-500 border-2 border-white shadow-md" />
+        </div>
+      )}
+
+      {/* Draggable Orange Delivery Pin Marker */}
+      {pinScreenPos && (
+        <div
+          role="slider"
+          aria-label="Drag to adjust delivery pin location"
+          aria-valuetext={`${activePinCoords.lat.toFixed(5)}, ${activePinCoords.lng.toFixed(5)}`}
+          data-testid="map-delivery-pin"
+          onPointerDown={handlePinPointerDown}
+          onPointerMove={handlePinPointerMove}
+          onPointerUp={handlePinPointerUp}
+          onPointerCancel={() => {
+            pinDragRef.current = null;
+            setDraggingPinCoords(null);
+          }}
+          style={{
+            left: `${pinScreenPos.left}px`,
+            top: `${pinScreenPos.top}px`,
+          }}
+          className="absolute -translate-x-1/2 -translate-y-full z-20 cursor-grab active:cursor-grabbing touch-none drop-shadow-[0_4px_10px_rgba(0,0,0,0.45)]"
+        >
+          <svg
+            width="34"
+            height="42"
+            viewBox="0 0 34 42"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+          >
+            <path
+              d="M17 1C8.716 1 2 7.716 2 16c0 10.65 13.06 23.43 14.37 24.68a.92.92 0 0 0 1.26 0C18.94 39.43 32 26.65 32 16 32 7.716 25.284 1 17 1Z"
+              fill="#F26522"
+              stroke="#FFFFFF"
+              strokeWidth="2.5"
+            />
+            <circle cx="17" cy="16" r="5.5" fill="#FFFFFF" />
+          </svg>
+        </div>
+      )}
+
+      {/* Zoom & Recenter Floating Controls */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        onPointerUp={(e) => e.stopPropagation()}
+        className="absolute top-2.5 right-2.5 z-30 flex flex-col gap-1.5"
+      >
+        <button
+          type="button"
+          data-testid="map-zoom-in-btn"
+          aria-label="Zoom in map"
+          onClick={() => setZoom((z) => Math.min(18, z + 1))}
+          className="w-8 h-8 rounded-lg bg-white/95 hover:bg-white text-[#18110D] border border-[#DFD3C8] shadow flex items-center justify-center transition-colors"
+        >
+          <Plus className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          data-testid="map-zoom-out-btn"
+          aria-label="Zoom out map"
+          onClick={() => setZoom((z) => Math.max(5, z - 1))}
+          className="w-8 h-8 rounded-lg bg-white/95 hover:bg-white text-[#18110D] border border-[#DFD3C8] shadow flex items-center justify-center transition-colors"
+        >
+          <Minus className="w-4 h-4" />
+        </button>
+        {hasPickedPin && (
+          <button
+            type="button"
+            data-testid="map-recenter-pin-btn"
+            aria-label="Center map on delivery pin"
+            onClick={() => {
+              setViewCenter({ lat: selectedCoords.lat, lng: selectedCoords.lng });
+              setZoom((z) => Math.max(15, z));
+            }}
+            className="w-8 h-8 rounded-lg bg-white/95 hover:bg-white text-[#F26522] border border-[#DFD3C8] shadow flex items-center justify-center transition-colors"
+          >
+            <Crosshair className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Attribution */}
+      <div className="pointer-events-none absolute bottom-1 right-1.5 z-20 px-1.5 py-0.5 rounded bg-white/85 text-[9px] font-medium text-[#3B2A1F]">
+        © OpenStreetMap
+      </div>
+    </div>
+  );
+};
+
 const CameraPanHelper: React.FC<{
   coords: { lat: number; lng: number };
   trigger: number;
@@ -106,10 +689,16 @@ const InnerPlacesSearch: React.FC<{
   const [suggestions, setSuggestions] = useState<PlaceSuggestionItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [resolvingLink, setResolvingLink] = useState(false);
+  const suppressNextSearchRef = useRef(false);
 
   const isLink = isGoogleMapsLinkOrCoords(query);
 
   useEffect(() => {
+    if (suppressNextSearchRef.current) {
+      suppressNextSearchRef.current = false;
+      setSuggestions([]);
+      return;
+    }
     if (!placesLib || isLink || query.trim().length < 3) {
       setSuggestions([]);
       return;
@@ -154,6 +743,7 @@ const InnerPlacesSearch: React.FC<{
     const resolved = await resolveGoogleMapsLink(query.trim());
     setResolvingLink(false);
     if (resolved.ok) {
+      suppressNextSearchRef.current = true;
       setSuggestions([]);
       setQuery(resolved.formattedAddress);
       onPlaceSelected({
@@ -207,6 +797,7 @@ const InnerPlacesSearch: React.FC<{
         formatted;
 
       sessionTokenRef.current = null;
+      suppressNextSearchRef.current = true;
       setSuggestions([]);
       setQuery(formatted);
 
@@ -342,10 +933,14 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
       : null
   );
   const [panTrigger, setPanTrigger] = useState(0);
+  const lastEmittedManualCoordsRef = useRef<{ lat: number; lng: number } | null>(
+    null
+  );
   const [detecting, setDetecting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [statusIsError, setStatusIsError] = useState(false);
   const [iframeBlockedGps, setIframeBlockedGps] = useState(false);
+  const [googleMapsAuthFailed, setGoogleMapsAuthFailed] = useState(false);
   const [liveDistance, setLiveDistance] = useState<{
     distanceKm: number | null;
     requiredOrderAmount: number;
@@ -359,9 +954,30 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
   });
 
   useEffect(() => {
+    if (typeof window === 'undefined' || !mapsApiKey) return;
+    const onQuotaError = () => setGoogleMapsAuthFailed(true);
+    const win = window as Window & { gm_authFailure?: () => void };
+    const prevAuthFailure = win.gm_authFailure;
+    win.gm_authFailure = () => {
+      setGoogleMapsAuthFailed(true);
+      prevAuthFailure?.();
+    };
+    window.addEventListener('gmp-quota-exceeded', onQuotaError);
+    return () => {
+      window.removeEventListener('gmp-quota-exceeded', onQuotaError);
+      win.gm_authFailure = prevAuthFailure;
+    };
+  }, [mapsApiKey]);
+
+  useEffect(() => {
     if (isValidGpsCoordinates(lat, lng)) {
       const nextLat = Number(lat);
       const nextLng = Number(lng);
+      const lastManual = lastEmittedManualCoordsRef.current;
+      const isEchoedManualPin =
+        lastManual !== null &&
+        Math.abs(lastManual.lat - nextLat) < 1e-6 &&
+        Math.abs(lastManual.lng - nextLng) < 1e-6;
       setCustomerSelectedDeliveryLocation({ lat: nextLat, lng: nextLng });
       setHasPickedPin(true);
       setPickedMeta((prev) => ({
@@ -369,8 +985,11 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
         lat: nextLat,
         lng: nextLng,
       }));
-      setPanTrigger((n) => n + 1);
+      if (!isEchoedManualPin) {
+        setPanTrigger((n) => n + 1);
+      }
     } else if (lat === null && lng === null) {
+      lastEmittedManualCoordsRef.current = null;
       setHasPickedPin(false);
       setPickedMeta(null);
       setLiveDistance({
@@ -440,6 +1059,9 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
     nextLng: number,
     pan = false
   ) => {
+    lastEmittedManualCoordsRef.current = pan
+      ? null
+      : { lat: nextLat, lng: nextLng };
     setCustomerSelectedDeliveryLocation({ lat: nextLat, lng: nextLng });
     setHasPickedPin(true);
     if (pan) setPanTrigger((n) => n + 1);
@@ -535,19 +1157,7 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
     onConfirmLocation(loc);
   };
 
-  if (!mapsApiKey) {
-    return (
-      <div
-        className={`rounded-xl border p-3 text-xs ${
-          isLight
-            ? 'bg-[#FAF6F2] border-[#E6DCD3] text-[#5C493C]'
-            : 'bg-[#18110D] border-[#33241C] text-[#C8B6A6]'
-        }`}
-      >
-        Interactive map is loading. You can still use GPS, paste a Google Maps Share Link, or enter your address manually.
-      </div>
-    );
-  }
+  const useInteractiveTileFallback = !mapsApiKey || googleMapsAuthFailed;
 
   return (
     <div
@@ -584,110 +1194,141 @@ export const GoogleMapLocationPicker: React.FC<GoogleMapLocationPickerProps> = (
         </button>
       </div>
 
-      <APIProvider apiKey={mapsApiKey} region="IN" language="en">
-        <InnerPlacesSearch
-          theme={theme}
-          onPlaceSelected={(loc) => {
-            setCustomerSelectedDeliveryLocation({ lat: loc.lat, lng: loc.lng });
-            setHasPickedPin(true);
-            setPickedMeta(loc);
-            setPanTrigger((n) => n + 1);
-            onLocationPicked(loc);
-          }}
-          onLinkStatus={(msg, isErr) => {
-            setStatusIsError(Boolean(isErr));
-            setStatusMsg(msg);
-          }}
-        />
-
-        <div
-          className={`w-full ${heightClass} rounded-xl overflow-hidden border relative ${
-            isLight
-              ? 'border-[#E6DCD3] bg-[#FAF6F2]'
-              : 'border-[#38271E] bg-[#120C09]'
-          }`}
-        >
-          {!hasPickedPin && (
-            <div className="pointer-events-none absolute top-2 left-2 right-2 z-10 flex justify-center">
-              <span
-                className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold shadow-md ${
-                  isLight
-                    ? 'bg-white/95 border-[#E6DCD3] text-[#18110D]'
-                    : 'bg-[#140E0B]/90 border-[#F26522]/50 text-[#F9F4EF]'
-                }`}
-              >
-                Tap "Use My Current Location" or tap on map to place your delivery pin
-              </span>
-            </div>
-          )}
-          <GoogleMap
-            mapId="DEMO_MAP_ID"
-            defaultZoom={hasInitialCoords ? 16 : 11}
-            defaultCenter={customerSelectedDeliveryLocation}
-            gestureHandling="greedy"
-            disableDefaultUI={false}
-            streetViewControl={false}
-            mapTypeControl={false}
-            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-            onClick={(ev) => {
-              const ll = ev.detail?.latLng;
-              if (ll) {
-                void handlePinChosen(ll.lat, ll.lng, false);
-              }
+      {useInteractiveTileFallback ? (
+        <div className="space-y-2.5">
+          <FallbackPlacesSearch
+            theme={theme}
+            onPlaceSelected={(loc) => {
+              setCustomerSelectedDeliveryLocation({ lat: loc.lat, lng: loc.lng });
+              setHasPickedPin(true);
+              setPickedMeta(loc);
+              setPanTrigger((n) => n + 1);
+              onLocationPicked(loc);
             }}
+            onLinkStatus={(msg, isErr) => {
+              setStatusIsError(Boolean(isErr));
+              setStatusMsg(msg);
+            }}
+          />
+
+          <InteractiveTileMapCanvas
+            selectedCoords={customerSelectedDeliveryLocation}
+            hasPickedPin={hasPickedPin}
+            currentGpsLocation={customerCurrentGPSLocation}
+            panTrigger={panTrigger}
+            heightClass={heightClass}
+            isLight={isLight}
+            onPinCommit={(nextLat, nextLng) => {
+              void handlePinChosen(nextLat, nextLng, false);
+            }}
+          />
+        </div>
+      ) : (
+        <APIProvider apiKey={mapsApiKey} region="IN" language="en">
+          <InnerPlacesSearch
+            theme={theme}
+            onPlaceSelected={(loc) => {
+              setCustomerSelectedDeliveryLocation({ lat: loc.lat, lng: loc.lng });
+              setHasPickedPin(true);
+              setPickedMeta(loc);
+              setPanTrigger((n) => n + 1);
+              onLocationPicked(loc);
+            }}
+            onLinkStatus={(msg, isErr) => {
+              setStatusIsError(Boolean(isErr));
+              setStatusMsg(msg);
+            }}
+          />
+
+          <div
+            className={`w-full ${heightClass} rounded-xl overflow-hidden border relative ${
+              isLight
+                ? 'border-[#E6DCD3] bg-[#FAF6F2]'
+                : 'border-[#38271E] bg-[#120C09]'
+            }`}
           >
-            <CameraPanHelper
-              coords={customerSelectedDeliveryLocation}
-              trigger={panTrigger}
-            />
-            {/* Customer Current GPS Location Marker (Blue Pulsing Dot — strictly separate from Restaurant Origin & Delivery Pin) */}
-            {customerCurrentGPSLocation &&
-              isValidGpsCoordinates(
-                customerCurrentGPSLocation.lat,
-                customerCurrentGPSLocation.lng
-              ) && (
-                <AdvancedMarker
-                  position={{
-                    lat: customerCurrentGPSLocation.lat,
-                    lng: customerCurrentGPSLocation.lng,
-                  }}
-                  title="Your Current GPS Location"
+            {!hasPickedPin && (
+              <div className="pointer-events-none absolute top-2 left-2 right-2 z-10 flex justify-center">
+                <span
+                  className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold shadow-md ${
+                    isLight
+                      ? 'bg-white/95 border-[#E6DCD3] text-[#18110D]'
+                      : 'bg-[#140E0B]/90 border-[#F26522]/50 text-[#F9F4EF]'
+                  }`}
                 >
-                  <div className="relative flex items-center justify-center">
-                    <span className="absolute w-7 h-7 rounded-full bg-sky-500/35 animate-ping" />
-                    <span className="relative w-3.5 h-3.5 rounded-full bg-sky-500 border-2 border-white shadow-md" />
-                  </div>
+                  Tap "Use My Current Location" or tap on map to place your delivery pin
+                </span>
+              </div>
+            )}
+            <GoogleMap
+              mapId="DEMO_MAP_ID"
+              defaultZoom={hasInitialCoords ? 16 : 11}
+              defaultCenter={customerSelectedDeliveryLocation}
+              gestureHandling="greedy"
+              disableDefaultUI={false}
+              streetViewControl={false}
+              mapTypeControl={false}
+              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+              onClick={(ev) => {
+                const ll = ev.detail?.latLng;
+                if (ll) {
+                  void handlePinChosen(ll.lat, ll.lng, false);
+                }
+              }}
+            >
+              <CameraPanHelper
+                coords={customerSelectedDeliveryLocation}
+                trigger={panTrigger}
+              />
+              {/* Customer Current GPS Location Marker (Blue Pulsing Dot — strictly separate from Restaurant Origin & Delivery Pin) */}
+              {customerCurrentGPSLocation &&
+                isValidGpsCoordinates(
+                  customerCurrentGPSLocation.lat,
+                  customerCurrentGPSLocation.lng
+                ) && (
+                  <AdvancedMarker
+                    position={{
+                      lat: customerCurrentGPSLocation.lat,
+                      lng: customerCurrentGPSLocation.lng,
+                    }}
+                    title="Your Current GPS Location"
+                  >
+                    <div className="relative flex items-center justify-center">
+                      <span className="absolute w-7 h-7 rounded-full bg-sky-500/35 animate-ping" />
+                      <span className="relative w-3.5 h-3.5 rounded-full bg-sky-500 border-2 border-white shadow-md" />
+                    </div>
+                  </AdvancedMarker>
+                )}
+              {/* Customer Selected Delivery Location Marker (Orange Pin — ONLY shown after actual GPS detection or user selection) */}
+              {hasPickedPin && (
+                <AdvancedMarker
+                  position={customerSelectedDeliveryLocation}
+                  draggable={true}
+                  title="Drag or tap map to move your delivery destination pin"
+                  onDragEnd={(ev) => {
+                    const pos = ev.latLng;
+                    if (pos) {
+                      const nextLat =
+                        typeof pos.lat === 'function' ? pos.lat() : Number(pos.lat);
+                      const nextLng =
+                        typeof pos.lng === 'function' ? pos.lng() : Number(pos.lng);
+                      if (Number.isFinite(nextLat) && Number.isFinite(nextLng)) {
+                        void handlePinChosen(nextLat, nextLng, false);
+                      }
+                    }
+                  }}
+                >
+                  <Pin
+                    background="#F26522"
+                    borderColor="#FFFFFF"
+                    glyphColor="#FFFFFF"
+                  />
                 </AdvancedMarker>
               )}
-            {/* Customer Selected Delivery Location Marker (Orange Pin — ONLY shown after actual GPS detection or user selection) */}
-            {hasPickedPin && (
-              <AdvancedMarker
-                position={customerSelectedDeliveryLocation}
-                draggable={true}
-                title="Drag or tap map to move your delivery destination pin"
-                onDragEnd={(ev) => {
-                  const pos = ev.latLng;
-                  if (pos) {
-                    const nextLat =
-                      typeof pos.lat === 'function' ? pos.lat() : Number(pos.lat);
-                    const nextLng =
-                      typeof pos.lng === 'function' ? pos.lng() : Number(pos.lng);
-                    if (Number.isFinite(nextLat) && Number.isFinite(nextLng)) {
-                      void handlePinChosen(nextLat, nextLng, false);
-                    }
-                  }
-                }}
-              >
-                <Pin
-                  background="#F26522"
-                  borderColor="#FFFFFF"
-                  glyphColor="#FFFFFF"
-                />
-              </AdvancedMarker>
-            )}
-          </GoogleMap>
-        </div>
-      </APIProvider>
+            </GoogleMap>
+          </div>
+        </APIProvider>
+      )}
 
       {/* Live Road Distance Readout from Fixed Restaurant Origin (ONLY when customer has selected a location) */}
       {showDistanceInfo && hasPickedPin && (

@@ -111,6 +111,8 @@ describe('Fusion Restaurant Privacy, No-Admin Lockdown, Isolation & 72h Retentio
     db.auditLogs = [];
     delete db.lastRetentionRun;
     db.settings.whatsappNumber = '919664253541';
+    db.settings.secondaryWhatsappNumber = '918678819788';
+    db.whatsappDispatchSequence = 0;
     db.settings.isAcceptingOrders = true;
     db.settings.codEnabled = true;
     db.settings.upiEnabled = true;
@@ -652,5 +654,99 @@ describe('Fusion Restaurant Privacy, No-Admin Lockdown, Isolation & 72h Retentio
     assert.equal(secondRun.deletedOrdersCount, 0);
     assert.equal(secondRun.archivedAccountingCount, 0);
     assert.equal(secondRun.preservedActiveOrdersCount, 1);
+  });
+
+  it('alternates consecutive customer orders cleanly between 919664253541 and 918678819788 without losing or skipping turns on retries or invalid requests', async () => {
+    db.whatsappDispatchSequence = 0;
+    db.settings.whatsappNumber = '919664253541';
+    db.settings.secondaryWhatsappNumber = '918678819788';
+
+    const guestInit = await apiJson(baseUrl, '/api/auth/cookie-consent', {
+      method: 'POST',
+      body: { accepted: true },
+    });
+    assert.equal(guestInit.status, 200);
+    const visitorToken = guestInit.json.visitorToken as string;
+
+    const placeOrder = (key: string, paymentMethod: 'Cash on Delivery' | 'Online Payment (UPI)' = 'Cash on Delivery') =>
+      apiJson(baseUrl, '/api/orders', {
+        method: 'POST',
+        visitorToken,
+        body: {
+          customerName: 'Test Customer',
+          clientOrderKey: key,
+          paymentMethod,
+          addressPayload: {
+            recipientName: 'Test Customer',
+            streetLocality: 'Kuchaikote Bazaar, Bihar 841501',
+            formattedAddress: 'Kuchaikote Bazaar, Bihar 841501',
+            lat: 26.561,
+            lng: 84.332,
+          },
+          items: [{ dishId: 'veg-chowmein', quantity: 2, portion: 'Full' }],
+        },
+      });
+
+    // Order 1 -> Primary 919664253541
+    const order1 = await placeOrder('alt_order_key_1', 'Cash on Delivery');
+    assert.equal(order1.status, 201);
+    assert.equal(order1.json.assignedWhatsappNumber, '919664253541');
+    assert.ok(String(order1.json.whatsappUrl).startsWith('https://wa.me/919664253541?text='));
+    assert.equal(order1.json.order.deliveryFee, 0);
+    assert.equal(order1.json.order.tax, 0);
+    assert.equal(order1.json.order.total, order1.json.order.subtotal);
+
+    // Duplicate retry with identical clientOrderKey MUST return Order 1 & NOT advance sequence
+    const retry1 = await placeOrder('alt_order_key_1', 'Cash on Delivery');
+    assert.equal(retry1.status, 200);
+    assert.equal(retry1.json.duplicatePrevented, true);
+    assert.equal(retry1.json.order.id, order1.json.order.id);
+    assert.equal(retry1.json.assignedWhatsappNumber, '919664253541');
+
+    // Invalid empty order MUST fail cleanly & NOT advance sequence
+    const failedOrder = await apiJson(baseUrl, '/api/orders', {
+      method: 'POST',
+      visitorToken,
+      body: {
+        customerName: 'Invalid Customer',
+        items: [],
+      },
+    });
+    assert.equal(failedOrder.status, 400);
+
+    // Order 2 -> Secondary 918678819788 (+91 86788 19788)
+    const order2 = await placeOrder('alt_order_key_2', 'Online Payment (UPI)');
+    assert.equal(order2.status, 201);
+    assert.equal(order2.json.assignedWhatsappNumber, '918678819788');
+    assert.ok(String(order2.json.whatsappUrl).startsWith('https://wa.me/918678819788?text='));
+    assert.equal(order2.json.order.deliveryFee, 0);
+    assert.equal(order2.json.order.tax, 0);
+
+    // Order 3 -> Primary 919664253541
+    const order3 = await placeOrder('alt_order_key_3', 'Cash on Delivery');
+    assert.equal(order3.status, 201);
+    assert.equal(order3.json.assignedWhatsappNumber, '919664253541');
+    assert.ok(String(order3.json.whatsappUrl).startsWith('https://wa.me/919664253541?text='));
+
+    // Order 4 -> Secondary 918678819788
+    const order4 = await placeOrder('alt_order_key_4', 'Cash on Delivery');
+    assert.equal(order4.status, 201);
+    assert.equal(order4.json.assignedWhatsappNumber, '918678819788');
+    assert.ok(String(order4.json.whatsappUrl).startsWith('https://wa.me/918678819788?text='));
+  });
+
+  it('validates /api/geocode/search query length and resolves coordinate queries cleanly', async () => {
+    const shortRes = await apiJson(baseUrl, '/api/geocode/search?q=a');
+    assert.equal(shortRes.status, 400);
+
+    const coordRes = await apiJson(
+      baseUrl,
+      '/api/geocode/search?q=26.56510,84.33520'
+    );
+    assert.equal(coordRes.status, 200);
+    assert.ok(Array.isArray(coordRes.json.results));
+    assert.equal(coordRes.json.results.length, 1);
+    assert.equal(coordRes.json.results[0].lat, 26.5651);
+    assert.equal(coordRes.json.results[0].lng, 84.3352);
   });
 });

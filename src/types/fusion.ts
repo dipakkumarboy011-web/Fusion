@@ -229,6 +229,7 @@ export interface OrderRecord {
   estimatedDeliveryMinutes: number;
   whatsappMessage: string;
   whatsappUrl: string;
+  assignedWhatsappNumber?: string;
   createdAt: string;
   updatedAt: string;
   statusHistory: {
@@ -281,6 +282,7 @@ export interface FusionSettings {
   restaurantName: string;
   tagline: string;
   whatsappNumber: string;
+  secondaryWhatsappNumber?: string;
   defaultDeliveryFee: number;
   freeDeliveryThreshold: number;
   taxRatePercent: number;

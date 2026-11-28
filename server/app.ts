@@ -21,6 +21,7 @@ import {
   normalizeWhatsAppNumber,
   parseDeliveryMinutes,
   pruneExpired24HourOrders,
+  selectNextAlternatingWhatsAppNumber,
   validateIndianAddress,
 } from '../src/utils/ordering.ts';
 import {
@@ -535,6 +536,185 @@ async function geocodeAddressServer(
   }
 
   return null;
+}
+
+interface PlaceSearchCandidate {
+  lat: number;
+  lng: number;
+  formattedAddress: string;
+  streetLocality: string;
+  city: string;
+  pinCode: string;
+  source: 'google_geocoding' | 'osm_nominatim' | 'google_maps_link';
+}
+
+async function searchPlacesServer(
+  queryText: string,
+  biasOrigin?: { lat: number; lng: number }
+): Promise<PlaceSearchCandidate[]> {
+  const cleanQuery = queryText.trim();
+  if (cleanQuery.length < 2) return [];
+
+  if (
+    /^-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}$/.test(cleanQuery) ||
+    /(?:maps\.app\.goo\.gl|goo\.gl\/maps|google\.com\/maps|maps\.google\.)/i.test(
+      cleanQuery
+    )
+  ) {
+    const resolvedLink = await resolveGoogleMapsLinkServer(cleanQuery);
+    if (resolvedLink) {
+      return [
+        {
+          lat: resolvedLink.lat,
+          lng: resolvedLink.lng,
+          formattedAddress: resolvedLink.formattedAddress,
+          streetLocality: resolvedLink.streetLocality,
+          city: resolvedLink.city,
+          pinCode: resolvedLink.pinCode,
+          source: 'google_maps_link',
+        },
+      ];
+    }
+  }
+
+  const apiKey = getMapsApiKey();
+  if (apiKey) {
+    try {
+      const boundsParam =
+        biasOrigin && isValidLatLng(biasOrigin.lat, biasOrigin.lng)
+          ? `&bounds=${encodeURIComponent(
+              `${biasOrigin.lat - 0.35},${biasOrigin.lng - 0.35}|${
+                biasOrigin.lat + 0.35
+              },${biasOrigin.lng + 0.35}`
+            )}`
+          : '';
+      const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(
+        cleanQuery
+      )}&region=in${boundsParam}&key=${encodeURIComponent(apiKey)}`;
+      const geoRes = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (geoRes.ok) {
+        const data = (await geoRes.json()) as {
+          status?: string;
+          results?: {
+            formatted_address?: string;
+            address_components?: { long_name: string; types: string[] }[];
+            geometry?: { location?: { lat?: number; lng?: number } };
+          }[];
+        };
+        if (data.status === 'OK' && Array.isArray(data.results)) {
+          const candidates: PlaceSearchCandidate[] = [];
+          for (const item of data.results.slice(0, 5)) {
+            const lat = item.geometry?.location?.lat;
+            const lng = item.geometry?.location?.lng;
+            if (!isValidLatLng(lat, lng)) continue;
+            const comps = item.address_components || [];
+            const findComp = (type: string) =>
+              comps.find((c) => c.types.includes(type))?.long_name || '';
+            const formattedAddress = item.formatted_address || cleanQuery;
+            candidates.push({
+              lat: Number(lat),
+              lng: Number(lng),
+              formattedAddress,
+              streetLocality:
+                findComp('sublocality_level_1') ||
+                findComp('neighborhood') ||
+                findComp('route') ||
+                formattedAddress.split(',')[0] ||
+                cleanQuery,
+              city:
+                findComp('locality') ||
+                findComp('administrative_area_level_2') ||
+                '',
+              pinCode: findComp('postal_code') || '',
+              source: 'google_geocoding',
+            });
+          }
+          if (candidates.length > 0) return candidates;
+        }
+      }
+    } catch (err) {
+      console.warn('Google place search warning:', err);
+    }
+  }
+
+  const runNominatimSearch = async (bounded: boolean): Promise<PlaceSearchCandidate[]> => {
+    try {
+      const viewboxParam =
+        bounded && biasOrigin && isValidLatLng(biasOrigin.lat, biasOrigin.lng)
+          ? `&viewbox=${biasOrigin.lng - 0.35},${biasOrigin.lat + 0.35},${
+              biasOrigin.lng + 0.35
+            },${biasOrigin.lat - 0.35}&bounded=1`
+          : biasOrigin && isValidLatLng(biasOrigin.lat, biasOrigin.lng)
+          ? `&viewbox=${biasOrigin.lng - 0.35},${biasOrigin.lat + 0.35},${
+              biasOrigin.lng + 0.35
+            },${biasOrigin.lat - 0.35}`
+          : '';
+      const osmUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&q=${encodeURIComponent(
+        cleanQuery
+      )}&countrycodes=in${viewboxParam}&limit=5`;
+      const osmRes = await fetch(osmUrl, {
+        headers: {
+          'User-Agent': 'FusionFoodDeliveryApp/1.0 (care@fusionfood.in)',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!osmRes.ok) return [];
+      const rows = (await osmRes.json()) as {
+        lat?: string;
+        lon?: string;
+        display_name?: string;
+        address?: {
+          road?: string;
+          neighbourhood?: string;
+          suburb?: string;
+          village?: string;
+          town?: string;
+          city?: string;
+          state_district?: string;
+          state?: string;
+          postcode?: string;
+        };
+      }[];
+      const candidates: PlaceSearchCandidate[] = [];
+      for (const row of rows || []) {
+        const lat = parseFloat(String(row.lat ?? 'NaN'));
+        const lng = parseFloat(String(row.lon ?? 'NaN'));
+        if (!isValidLatLng(lat, lng)) continue;
+        const addr = row.address || {};
+        const formattedAddress = row.display_name || cleanQuery;
+        const streetLocality =
+          addr.road ||
+          addr.neighbourhood ||
+          addr.suburb ||
+          addr.village ||
+          formattedAddress.split(',').slice(0, 2).join(', ');
+        const city =
+          addr.city ||
+          addr.town ||
+          addr.village ||
+          addr.state_district ||
+          addr.state ||
+          '';
+        candidates.push({
+          lat,
+          lng,
+          formattedAddress,
+          streetLocality,
+          city,
+          pinCode: addr.postcode || '',
+          source: 'osm_nominatim',
+        });
+      }
+      return candidates;
+    } catch (err) {
+      console.warn('Nominatim place search warning:', err);
+      return [];
+    }
+  };
+
+  const localResults = await runNominatimSearch(true);
+  if (localResults.length > 0) return localResults;
+  return await runNominatimSearch(false);
 }
 
 async function calculateRoadDistanceKm(
@@ -1713,6 +1893,17 @@ export function createFusionApp() {
     res.status(503).json({ error: 'Could not determine approximate network location' });
   });
 
+  // --- FORWARD PLACE SEARCH (Google Geocoding / OSM Nominatim) ---
+  app.get('/api/geocode/search', geoRateLimiter, async (req: Request, res: Response) => {
+    const queryText = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (queryText.length < 2 || queryText.length > 200) {
+      res.status(400).json({ error: 'Search query must be between 2 and 200 characters.', results: [] });
+      return;
+    }
+    const results = await searchPlacesServer(queryText, db.deliveryOrigin);
+    res.json({ results });
+  });
+
   // --- GOOGLE MAPS SHARE LINK / COORDINATES RESOLVER ---
   app.post('/api/geocode/resolve-link', geoRateLimiter, async (req: Request, res: Response) => {
     const input = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
@@ -1865,13 +2056,21 @@ export function createFusionApp() {
       clientOrderKey: rawClientOrderKey = '',
     } = req.body;
 
-    // Never allow client requests to overwrite or redirect the official WhatsApp number
+    // Never allow client requests to overwrite or redirect the official WhatsApp dispatch numbers
     if (
       rawAdminWhatsappNumber !== undefined &&
       String(rawAdminWhatsappNumber || '').trim() !== ''
     ) {
       const attempted = normalizeWhatsAppNumber(String(rawAdminWhatsappNumber));
-      if (attempted && attempted !== db.settings.whatsappNumber) {
+      const allowedPrimary = normalizeWhatsAppNumber(db.settings.whatsappNumber);
+      const allowedSecondary = normalizeWhatsAppNumber(
+        db.settings.secondaryWhatsappNumber || ''
+      );
+      if (
+        attempted &&
+        attempted !== allowedPrimary &&
+        attempted !== allowedSecondary
+      ) {
         recordAuditLog({
           actorId: user?.id || ownerId,
           actorEmail: user?.email || '',
@@ -1904,6 +2103,8 @@ export function createFusionApp() {
           res.status(200).json({
             order: existingOrder,
             whatsappUrl: existingOrder.whatsappUrl,
+            assignedWhatsappNumber:
+              existingOrder.assignedWhatsappNumber || db.settings.whatsappNumber,
             whatsappMessage: existingOrder.whatsappMessage,
             visitorId: !user ? visitorId : undefined,
             visitorToken: issuedVisitorToken,
@@ -2290,9 +2491,24 @@ export function createFusionApp() {
       orderDate: nowIso,
     });
 
-    // Always use authoritative server-controlled official restaurant WhatsApp number
-    const whatsappUrl = buildWhatsAppClickToChatUrl(
+    // Alternate consecutive orders cleanly between official primary (919664253541)
+    // and secondary (918678819788) restaurant WhatsApp numbers.
+    const currentSequence =
+      typeof db.whatsappDispatchSequence === 'number' &&
+      Number.isFinite(db.whatsappDispatchSequence) &&
+      db.whatsappDispatchSequence >= 0
+        ? Math.floor(db.whatsappDispatchSequence)
+        : 0;
+    const whatsappDispatch = selectNextAlternatingWhatsAppNumber(
+      currentSequence,
       db.settings.whatsappNumber,
+      db.settings.secondaryWhatsappNumber
+    );
+    db.whatsappDispatchSequence = whatsappDispatch.nextSequenceIndex;
+    const assignedWhatsappNumber = whatsappDispatch.whatsappNumber;
+
+    const whatsappUrl = buildWhatsAppClickToChatUrl(
+      assignedWhatsappNumber,
       whatsappMessage
     );
 
@@ -2329,6 +2545,7 @@ export function createFusionApp() {
       estimatedDeliveryMinutes: computedDeliveryMinutes,
       whatsappMessage,
       whatsappUrl,
+      assignedWhatsappNumber,
       createdAt: nowIso,
       updatedAt: nowIso,
       statusHistory: [
@@ -2358,13 +2575,15 @@ export function createFusionApp() {
     res.status(201).json({
       order: newOrder,
       whatsappUrl,
+      assignedWhatsappNumber,
+      whatsappSlot: whatsappDispatch.slot,
       whatsappMessage,
       visitorId: !user ? visitorId : undefined,
       visitorToken: issuedVisitorToken,
       eligibility,
       whatsappConfigured:
-        Boolean(db.settings.whatsappNumber) &&
-        db.settings.whatsappNumber !== 'YOUR_PRIVATE_NUMBER',
+        Boolean(assignedWhatsappNumber) &&
+        assignedWhatsappNumber !== 'YOUR_PRIVATE_NUMBER',
     });
   });
 

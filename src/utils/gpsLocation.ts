@@ -475,3 +475,65 @@ export async function detectDeliveryLocation(options?: {
     errorMessage,
   };
 }
+
+export const MAP_TILE_SIZE = 256;
+const MAX_MERCATOR_LAT = 85.05112878;
+
+export function clampMercatorLat(lat: number): number {
+  if (!Number.isFinite(lat)) return 0;
+  return Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+}
+
+export function normalizeLongitude(lng: number): number {
+  if (!Number.isFinite(lng)) return 0;
+  return ((((lng + 180) % 360) + 360) % 360) - 180;
+}
+
+export function latLngToWorldPx(
+  lat: number,
+  lng: number,
+  zoom: number
+): { x: number; y: number } {
+  const safeZoom = Math.max(0, Math.min(22, Number.isFinite(zoom) ? zoom : 12));
+  const scale = MAP_TILE_SIZE * Math.pow(2, safeZoom);
+  const clampedLat = clampMercatorLat(lat);
+  const sinLat = Math.sin((clampedLat * Math.PI) / 180);
+  const x = ((normalizeLongitude(lng) + 180) / 360) * scale;
+  const y =
+    (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
+  return { x, y };
+}
+
+export function worldPxToLatLng(
+  px: number,
+  py: number,
+  zoom: number
+): { lat: number; lng: number } {
+  const safeZoom = Math.max(0, Math.min(22, Number.isFinite(zoom) ? zoom : 12));
+  const scale = MAP_TILE_SIZE * Math.pow(2, safeZoom);
+  const clampedPy = Math.max(0, Math.min(scale, py));
+  const lng = (px / scale) * 360 - 180;
+  const n = Math.PI - (2 * Math.PI * clampedPy) / scale;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  return {
+    lat: clampMercatorLat(lat),
+    lng: normalizeLongitude(lng),
+  };
+}
+
+/**
+ * Computes a new lat/lng coordinate from a starting lat/lng and a screen pixel delta (dx, dy)
+ * at the given zoom level. Storing startLat/startLng instead of cached world pixels ensures
+ * zoom updates occurring mid-drag never warp the coordinate across projections.
+ */
+export function offsetLatLngByScreenDelta(
+  startLat: number,
+  startLng: number,
+  dx: number,
+  dy: number,
+  zoom: number
+): { lat: number; lng: number } {
+  const startWorld = latLngToWorldPx(startLat, startLng, zoom);
+  return worldPxToLatLng(startWorld.x + dx, startWorld.y + dy, zoom);
+}
+

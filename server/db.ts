@@ -70,6 +70,7 @@ export interface DatabaseSchema {
   dishes: Dish[];
   restaurants: Restaurant[];
   settings: FusionSettings;
+  whatsappDispatchSequence?: number;
   deliveryOrigin: AdminDeliveryOrigin;
 }
 
@@ -132,6 +133,7 @@ function createInitialDb(): DatabaseSchema {
     auditLogs: [],
     dishes: INITIAL_DISHES,
     restaurants: INITIAL_RESTAURANTS,
+    whatsappDispatchSequence: 0,
     settings: {
       ...INITIAL_SETTINGS,
       deliveryDistanceConfig: { ...DEFAULT_DELIVERY_DISTANCE_CONFIG },
@@ -141,6 +143,13 @@ function createInitialDb(): DatabaseSchema {
           ? normalizeWhatsAppNumber(process.env.FUSION_WHATSAPP_NUMBER) ||
             INITIAL_SETTINGS.whatsappNumber
           : INITIAL_SETTINGS.whatsappNumber,
+      secondaryWhatsappNumber:
+        process.env.FUSION_SECONDARY_WHATSAPP_NUMBER &&
+        process.env.FUSION_SECONDARY_WHATSAPP_NUMBER !== 'YOUR_PRIVATE_NUMBER'
+          ? normalizeWhatsAppNumber(
+              process.env.FUSION_SECONDARY_WHATSAPP_NUMBER
+            ) || INITIAL_SETTINGS.secondaryWhatsappNumber
+          : INITIAL_SETTINGS.secondaryWhatsappNumber,
     },
     deliveryOrigin: { ...DEFAULT_DELIVERY_ORIGIN },
   };
@@ -223,6 +232,12 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
       ? normalizeWhatsAppNumber(process.env.FUSION_WHATSAPP_NUMBER)
       : '';
 
+  const envSecondaryWhatsapp =
+    process.env.FUSION_SECONDARY_WHATSAPP_NUMBER &&
+    process.env.FUSION_SECONDARY_WHATSAPP_NUMBER !== 'YOUR_PRIVATE_NUMBER'
+      ? normalizeWhatsAppNumber(process.env.FUSION_SECONDARY_WHATSAPP_NUMBER)
+      : '';
+
   const needsZeroFeeUpgrade =
     parsed.settings?.defaultDeliveryFee !== 0 ||
     parsed.settings?.freeDeliveryThreshold !== 0 ||
@@ -250,6 +265,12 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
       : parsed.restaurants && parsed.restaurants.length > 0
         ? parsed.restaurants.map((r) => ({ ...r, deliveryFee: 0 }))
         : INITIAL_RESTAURANTS,
+    whatsappDispatchSequence:
+      typeof parsed.whatsappDispatchSequence === 'number' &&
+      Number.isFinite(parsed.whatsappDispatchSequence) &&
+      parsed.whatsappDispatchSequence >= 0
+        ? Math.floor(parsed.whatsappDispatchSequence)
+        : 0,
     settings: {
       ...INITIAL_SETTINGS,
       ...(parsed.settings || {}),
@@ -269,6 +290,13 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
             parsed.settings?.whatsappNumber ||
             INITIAL_SETTINGS.whatsappNumber
         ) || INITIAL_SETTINGS.whatsappNumber,
+      secondaryWhatsappNumber:
+        normalizeWhatsAppNumber(
+          envSecondaryWhatsapp ||
+            parsed.settings?.secondaryWhatsappNumber ||
+            INITIAL_SETTINGS.secondaryWhatsappNumber ||
+            ''
+        ) || INITIAL_SETTINGS.secondaryWhatsappNumber,
     },
     deliveryOrigin: { ...DEFAULT_DELIVERY_ORIGIN },
   };

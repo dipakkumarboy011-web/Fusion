@@ -48,6 +48,7 @@ import {
   formatDistanceKm,
   formatDistanceMethodLabel,
 } from '../utils/deliveryRules.ts';
+import { GoogleMapLocationPicker } from './GoogleMapLocationPicker.tsx';
 
 const MapCameraPanController: React.FC<{
   coords: { lat: number; lng: number };
@@ -1126,7 +1127,58 @@ export const LocationAddressModal: React.FC<LocationAddressModalProps> = ({
                 </div>
               </div>
             </APIProvider>
-          ) : null}
+          ) : (
+            <GoogleMapLocationPicker
+              mapsApiKey={mapsApiKey}
+              lat={hasPickedCoords ? coords.lat : null}
+              lng={hasPickedCoords ? coords.lng : null}
+              currentGpsLocation={
+                customerCurrentGPSLocation
+                  ? {
+                      lat: customerCurrentGPSLocation.lat,
+                      lng: customerCurrentGPSLocation.lng,
+                      accuracyMeters: customerCurrentGPSLocation.accuracyMeters,
+                      address: customerCurrentGPSLocation.formattedAddress,
+                    }
+                  : null
+              }
+              onCurrentGpsDetected={(gps) => {
+                if (!gps) {
+                  setCustomerCurrentGPSLocation(null);
+                  return;
+                }
+                setCustomerCurrentGPSLocation({
+                  lat: gps.lat,
+                  lng: gps.lng,
+                  accuracyMeters: gps.accuracyMeters,
+                  formattedAddress: gps.address,
+                });
+                setCoords({ lat: gps.lat, lng: gps.lng });
+                setHasPickedCoords(true);
+                setPanTrigger((prev) => prev + 1);
+                if (gps.address) {
+                  setStreetLocality(gps.address);
+                  setGeoStatusTone('success');
+                  setGeoStatus(`Your Current Location: ${gps.address}`);
+                }
+              }}
+              onLocationPicked={(loc) => {
+                setStreetLocality(loc.formattedAddress || loc.streetLocality || '');
+                if (loc.city) setCity(loc.city);
+                if (loc.pinCode) setPinCode(loc.pinCode);
+                setCoords({ lat: loc.lat, lng: loc.lng });
+                setHasPickedCoords(true);
+                setPanTrigger((prev) => prev + 1);
+                setGeoStatusTone('success');
+                setGeoStatus(`Selected on Map: ${loc.formattedAddress}`);
+              }}
+              title="Interactive Delivery Map · मैप पर पिन चुनें"
+              heightClass="h-56"
+              showDistanceInfo={false}
+              showConfirmButton={false}
+              theme="dark"
+            />
+          )}
 
           {/* Option 2: Enter Address Manually */}
           <form onSubmit={handleSaveAddress} className="space-y-4 pt-2 border-t border-[#2C1E17]">

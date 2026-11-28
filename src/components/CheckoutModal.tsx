@@ -649,7 +649,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const isOnlinePaymentSelected =
     paymentMethod === 'Online Payment (UPI)' ||
     paymentMethod === 'UPI Instant Pay';
-  const orderCompleted = Boolean(createdOrder || upiCreatedOrder);
+  const completedOrder = createdOrder || upiCreatedOrder;
+  const orderCompleted = Boolean(completedOrder);
+  const step3ItemCount = completedOrder
+    ? completedOrder.items.reduce((acc, item) => acc + item.quantity, 0)
+    : totals.itemCount;
+  const step3DisplayTotal = completedOrder ? completedOrder.total : totals.total;
 
   const stepItems: { num: 1 | 2 | 3; label: string }[] = [
     { num: 1, label: 'Review Order' },
@@ -1253,11 +1258,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               {isOnlinePaymentSelected && (
                 <UpiPaymentFlow
                   mode="qr-only"
-                  amount={totals.total}
-                  subtotal={totals.subtotal}
-                  deliveryFee={totals.deliveryFee}
-                  tax={totals.tax}
-                  discount={totals.discount}
+                  amount={upiCreatedOrder ? upiCreatedOrder.total : totals.total}
+                  subtotal={
+                    upiCreatedOrder ? upiCreatedOrder.subtotal : totals.subtotal
+                  }
+                  deliveryFee={
+                    upiCreatedOrder
+                      ? upiCreatedOrder.deliveryFee
+                      : totals.deliveryFee
+                  }
+                  tax={upiCreatedOrder ? upiCreatedOrder.tax : totals.tax}
+                  discount={
+                    upiCreatedOrder ? upiCreatedOrder.discount : totals.discount
+                  }
                   items={items.map((i) => ({
                     name: i.dish.name,
                     quantity: i.quantity,
@@ -1335,11 +1348,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
                 <div className="pt-2 border-t border-[#EFE8E1] flex items-center justify-between text-sm">
                   <span className="font-bold text-[#5C493C]">
-                    Total Payable ({totals.itemCount}{' '}
-                    {totals.itemCount === 1 ? 'item' : 'items'})
+                    Total Payable ({step3ItemCount}{' '}
+                    {step3ItemCount === 1 ? 'item' : 'items'})
                   </span>
                   <span className="text-lg font-extrabold text-[#F26522] tabular-nums">
-                    ₹{totals.total}
+                    ₹{step3DisplayTotal}
                   </span>
                 </div>
               </div>
@@ -1422,7 +1435,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     )}
 
                     <div className="flex items-center justify-between gap-2 text-xs text-[#7D6859]">
-                      <span>Pay ₹{totals.total} upon delivery.</span>
+                      <span>Pay ₹{step3DisplayTotal} upon delivery.</span>
                       <button
                         type="button"
                         onClick={() => void handleCopyMessage(codWhatsappMessage)}
@@ -1448,11 +1461,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <UpiPaymentFlow
                   mode="confirm-only"
                   onViewQr={() => setCheckoutStep(2)}
-                  amount={totals.total}
-                  subtotal={totals.subtotal}
-                  deliveryFee={totals.deliveryFee}
-                  tax={totals.tax}
-                  discount={totals.discount}
+                  amount={upiCreatedOrder ? upiCreatedOrder.total : totals.total}
+                  subtotal={
+                    upiCreatedOrder ? upiCreatedOrder.subtotal : totals.subtotal
+                  }
+                  deliveryFee={
+                    upiCreatedOrder
+                      ? upiCreatedOrder.deliveryFee
+                      : totals.deliveryFee
+                  }
+                  tax={upiCreatedOrder ? upiCreatedOrder.tax : totals.tax}
+                  discount={
+                    upiCreatedOrder ? upiCreatedOrder.discount : totals.discount
+                  }
                   items={items.map((i) => ({
                     name: i.dish.name,
                     quantity: i.quantity,

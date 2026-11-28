@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  OFFICIAL_PRIMARY_WHATSAPP_NUMBER,
+  OFFICIAL_SECONDARY_WHATSAPP_NUMBER,
   buildWhatsAppClickToChatUrl,
   calculateCartTotals,
   calculateItemUnitPrice,
@@ -9,6 +11,7 @@ import {
   generateWhatsAppOrderMessage,
   parseDeliveryMinutes,
   parseVoiceOrderCommand,
+  selectNextAlternatingWhatsAppNumber,
   validateIndianAddress,
 } from './ordering.ts';
 import type { CartItem, Dish, OrderRecord } from '../types/fusion.ts';
@@ -1016,4 +1019,50 @@ test('generateWhatsAppOrderMessage formats Online Payment (UPI) with screenshot 
   assert.equal(upiMessage.toUpperCase().includes('PAYMENT SUCCESSFUL'), false);
   assert.equal(upiMessage.toUpperCase().includes('PAYMENT VERIFIED'), false);
   assert.equal(upiMessage.includes('['), false);
+});
+
+test('selectNextAlternatingWhatsAppNumber alternates consecutive orders cleanly between 919664253541 and 918678819788', () => {
+  assert.equal(OFFICIAL_PRIMARY_WHATSAPP_NUMBER, '919664253541');
+  assert.equal(OFFICIAL_SECONDARY_WHATSAPP_NUMBER, '918678819788');
+
+  const first = selectNextAlternatingWhatsAppNumber(
+    0,
+    '919664253541',
+    '+91 86788 19788'
+  );
+  assert.equal(first.whatsappNumber, '919664253541');
+  assert.equal(first.slot, 'primary');
+  assert.equal(first.nextSequenceIndex, 1);
+
+  const second = selectNextAlternatingWhatsAppNumber(
+    first.nextSequenceIndex,
+    '919664253541',
+    '+91 86788 19788'
+  );
+  assert.equal(second.whatsappNumber, '918678819788');
+  assert.equal(second.slot, 'secondary');
+  assert.equal(second.nextSequenceIndex, 2);
+
+  const third = selectNextAlternatingWhatsAppNumber(
+    second.nextSequenceIndex,
+    '919664253541',
+    '+91 86788 19788'
+  );
+  assert.equal(third.whatsappNumber, '919664253541');
+  assert.equal(third.slot, 'primary');
+  assert.equal(third.nextSequenceIndex, 3);
+
+  const fourth = selectNextAlternatingWhatsAppNumber(
+    third.nextSequenceIndex,
+    '919664253541',
+    '+91 86788 19788'
+  );
+  assert.equal(fourth.whatsappNumber, '918678819788');
+  assert.equal(fourth.slot, 'secondary');
+  assert.equal(fourth.nextSequenceIndex, 4);
+
+  // Invalid / negative sequence safely defaults to index 0 (primary)
+  const fallbackZero = selectNextAlternatingWhatsAppNumber(-5);
+  assert.equal(fallbackZero.whatsappNumber, '919664253541');
+  assert.equal(fallbackZero.nextSequenceIndex, 1);
 });

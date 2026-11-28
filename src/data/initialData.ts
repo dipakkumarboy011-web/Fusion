@@ -29,6 +29,10 @@ export const INITIAL_SETTINGS: FusionSettings = {
   whatsappNumber:
     (typeof process !== 'undefined' && process.env?.FUSION_WHATSAPP_NUMBER) ||
     '919664253541',
+  secondaryWhatsappNumber:
+    (typeof process !== 'undefined' &&
+      process.env?.FUSION_SECONDARY_WHATSAPP_NUMBER) ||
+    '918678819788',
   defaultDeliveryFee: 0,
   freeDeliveryThreshold: 0,
   taxRatePercent: 0,
