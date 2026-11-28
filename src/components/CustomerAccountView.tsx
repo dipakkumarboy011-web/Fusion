@@ -6,7 +6,6 @@ import {
   Clock,
   RotateCcw,
   LogOut,
-  ShieldCheck,
   Check,
   Plus,
   ArrowLeft,
@@ -15,6 +14,10 @@ import {
   Trash2,
   AlertTriangle,
 } from 'lucide-react';
+import {
+  firebaseAuth,
+  syncUserProfileToFirestore,
+} from '../lib/firebase.ts';
 import type {
   CustomerUser,
   Dish,
@@ -27,6 +30,7 @@ import type { DirectCustomerProfile } from './DirectOrderModal.tsx';
 
 interface CustomerAccountViewProps {
   user: CustomerUser | null;
+  authToken?: string | null;
   savedProfile: DirectCustomerProfile;
   addresses: SavedAddress[];
   orders: OrderRecord[];
@@ -42,7 +46,6 @@ interface CustomerAccountViewProps {
   onTrackOrder: (order: OrderRecord) => void;
   onQuickAddDish: (dish: Dish) => void;
   onToggleFavourite: (dishId: string) => void;
-  onOpenAdmin: () => void;
   onOpenLogin: () => void;
   onLogout: () => void;
   onBackHome: () => void;
@@ -50,6 +53,7 @@ interface CustomerAccountViewProps {
 
 export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   user,
+  authToken,
   savedProfile,
   addresses,
   orders,
@@ -64,7 +68,6 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   onDirectOrderDish,
   onTrackOrder,
   onQuickAddDish,
-  onOpenAdmin,
   onOpenLogin,
   onLogout,
   onBackHome,
@@ -97,13 +100,19 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
         consentToSave: true,
       });
 
+      if (firebaseAuth.currentUser && firebaseAuth.currentUser.emailVerified) {
+        await syncUserProfileToFirestore(firebaseAuth.currentUser, {
+          name: name.trim(),
+        }).catch(() => {});
+      }
+
       if (user) {
-        const token = localStorage.getItem('fusion_auth_token_v1') || '';
         const res = await fetch('/api/auth/profile', {
           method: 'PUT',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
           },
           body: JSON.stringify({ name: name.trim() }),
         });
@@ -143,16 +152,6 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
-          {user?.role === 'admin' && (
-            <button
-              type="button"
-              onClick={onOpenAdmin}
-              className="px-4 py-2.5 rounded-full bg-[#F26522] hover:bg-[#E04F16] text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg shadow-[#F26522]/25 transition-colors"
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>Open Admin Dashboard</span>
-            </button>
-          )}
           {user ? (
             <button
               type="button"

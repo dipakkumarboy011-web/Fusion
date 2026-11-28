@@ -180,7 +180,9 @@ export const UpiPaymentFlow: React.FC<UpiPaymentFlowProps> = ({
         orderDate: activeOrder?.createdAt,
       });
 
-  const waUrl = buildWhatsAppClickToChatUrl(whatsappNumber, waMessage);
+  const waUrl =
+    activeOrder?.whatsappUrl ||
+    buildWhatsAppClickToChatUrl(whatsappNumber, waMessage);
 
   return (
     <div

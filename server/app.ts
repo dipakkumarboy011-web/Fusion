@@ -5,19 +5,18 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import type {
   CustomerUser,
-  Dish,
   OrderRecord,
-  OrderStage,
-  PaymentVerificationStatus,
   SavedAddress,
 } from '../src/types/fusion.ts';
 import {
   FOOD_CATEGORIES,
-  INITIAL_DISHES,
   DEMO_CUSTOMER_REVIEWS,
+  IMG_CHEESE_NAAN,
 } from '../src/data/initialData.ts';
 import {
   buildWhatsAppClickToChatUrl,
+  calculateItemUnitPrice,
+  formatCustomizationSummary,
   generateWhatsAppOrderMessage,
   normalizeWhatsAppNumber,
   parseDeliveryMinutes,
@@ -26,28 +25,55 @@ import {
 } from '../src/utils/ordering.ts';
 import {
   evaluateDeliveryEligibility,
-  normalizeDeliveryDistanceConfig,
 } from '../src/utils/deliveryRules.ts';
 import { getRestaurantOperatingStatus } from '../src/utils/restaurantHours.ts';
 import {
-  ADMIN_EMAIL,
-  FIXED_ORIGIN_PLUS_CODE,
   SESSION_DURATION_MS,
   createSignedSessionToken,
   db,
   isServerlessRuntime,
+  pruneExpiredDataFromDb,
   pruneExpiredOrdersFromDb,
+  recordAuditLog,
   resolveUserFromSessionToken,
   revokeSessionToken,
   saveDatabase,
+  saveDatabaseAsync,
   syncDatabaseFromRemoteIfConfigured,
 } from './db.ts';
+import {
+  appendSetCookieHeader,
+  clearCookieHeader,
+  createOAuthStateToken,
+  createRateLimiter,
+  createSignedVisitorToken,
+  normalizeEmail,
+  sanitizeUserForClient,
+  timingSafeCompareStrings,
+  verifyOAuthStateToken,
+  verifySameOriginMutation,
+  verifySignedVisitorToken,
+} from './security.ts';
 
 dotenv.config();
 
 const SESSION_COOKIE_NAME = 'fusion_session_token';
-const VISITOR_COOKIE_NAME = 'fusion_visitor_id';
+const VISITOR_TOKEN_COOKIE_NAME = 'fusion_visitor_token';
+const OAUTH_STATE_COOKIE_NAME = 'fusion_oauth_state';
 const COOKIE_CONSENT_NAME = 'fusion_cookie_consent';
+
+const SERVER_SPECIAL_ITEMS: Record<
+  string,
+  { id: string; name: string; price: number; isVeg: boolean; image: string }
+> = {
+  'extra-cheese-naan': {
+    id: 'extra-cheese-naan',
+    name: 'Extra Cheese Naan',
+    price: 99,
+    isVeg: true,
+    image: IMG_CHEESE_NAAN,
+  },
+};
 
 function escapeHtml(value: string): string {
   return value
@@ -59,74 +85,96 @@ function escapeHtml(value: string): string {
 }
 
 function getAuthenticatedUser(req: Request): CustomerUser | null {
-  const token =
-    req.headers.authorization?.replace('Bearer ', '').trim() ||
-    req.cookies?.[SESSION_COOKIE_NAME];
+  const bearerHeader = req.headers.authorization || '';
+  const bearerToken = bearerHeader.startsWith('Bearer ')
+    ? bearerHeader.slice(7).trim()
+    : '';
+  const token = bearerToken || req.cookies?.[SESSION_COOKIE_NAME];
   if (!token) return null;
   return resolveUserFromSessionToken(token);
 }
 
-function getVisitorId(req: Request): string {
-  const fromHeader =
-    typeof req.headers['x-visitor-id'] === 'string'
-      ? req.headers['x-visitor-id'].trim()
+function getVerifiedVisitorId(req: Request): string {
+  const fromTokenHeader =
+    typeof req.headers['x-visitor-token'] === 'string'
+      ? req.headers['x-visitor-token'].trim()
       : '';
-  const fromQuery =
-    typeof req.query.visitorId === 'string' ? req.query.visitorId.trim() : '';
-  const fromCookie =
-    typeof req.cookies?.[VISITOR_COOKIE_NAME] === 'string'
-      ? req.cookies[VISITOR_COOKIE_NAME].trim()
+  const fromTokenCookie =
+    typeof req.cookies?.[VISITOR_TOKEN_COOKIE_NAME] === 'string'
+      ? req.cookies[VISITOR_TOKEN_COOKIE_NAME].trim()
       : '';
-  return fromHeader || fromQuery || fromCookie || '';
+
+  if (fromTokenHeader) {
+    const verified = verifySignedVisitorToken(fromTokenHeader);
+    if (verified) return verified;
+  }
+  if (fromTokenCookie) {
+    const verified = verifySignedVisitorToken(fromTokenCookie);
+    if (verified) return verified;
+  }
+  return '';
 }
 
 function getEffectiveOwnerId(req: Request, user: CustomerUser | null): string {
   if (user) return user.id;
-  const visitorId = getVisitorId(req);
+  const visitorId = getVerifiedVisitorId(req);
   if (visitorId) return `visitor_${visitorId}`;
   return '';
 }
 
 function setSessionCookie(res: Response, token: string, req?: Request) {
-  const isLocalhost =
-    req?.hostname === 'localhost' || req?.hostname === '127.0.0.1';
-  res.cookie(SESSION_COOKIE_NAME, token, {
+  appendSetCookieHeader(res, SESSION_COOKIE_NAME, token, {
     httpOnly: true,
-    secure: !isLocalhost,
-    sameSite: isLocalhost ? 'lax' : 'none',
-    maxAge: SESSION_DURATION_MS,
-    path: '/',
+    maxAgeMs: SESSION_DURATION_MS,
+    req,
   });
 }
 
-function setVisitorCookies(res: Response, visitorId: string, req?: Request) {
-  const isLocalhost =
-    req?.hostname === 'localhost' || req?.hostname === '127.0.0.1';
-  res.cookie(VISITOR_COOKIE_NAME, visitorId, {
-    httpOnly: false,
-    secure: !isLocalhost,
-    sameSite: isLocalhost ? 'lax' : 'none',
-    maxAge: SESSION_DURATION_MS,
-    path: '/',
+function setVisitorCookies(res: Response, visitorId: string, req?: Request): string {
+  const signedVisitorToken = createSignedVisitorToken(visitorId);
+  appendSetCookieHeader(res, VISITOR_TOKEN_COOKIE_NAME, signedVisitorToken, {
+    httpOnly: true,
+    maxAgeMs: SESSION_DURATION_MS,
+    req,
   });
-  res.cookie(COOKIE_CONSENT_NAME, 'accepted', {
+  appendSetCookieHeader(res, COOKIE_CONSENT_NAME, 'accepted', {
     httpOnly: false,
-    secure: !isLocalhost,
-    sameSite: isLocalhost ? 'lax' : 'none',
-    maxAge: SESSION_DURATION_MS,
-    path: '/',
+    maxAgeMs: SESSION_DURATION_MS,
+    req,
   });
+  return signedVisitorToken;
 }
 
 function clearSessionCookie(res: Response, req?: Request) {
-  const isLocalhost =
-    req?.hostname === 'localhost' || req?.hostname === '127.0.0.1';
-  res.clearCookie(SESSION_COOKIE_NAME, {
+  clearCookieHeader(res, SESSION_COOKIE_NAME, {
     httpOnly: true,
-    secure: !isLocalhost,
-    sameSite: isLocalhost ? 'lax' : 'none',
-    path: '/',
+    req,
   });
+}
+
+function canAccessOrder(
+  order: OrderRecord,
+  user: CustomerUser | null,
+  verifiedVisitorId: string
+): boolean {
+  if (user) {
+    if (order.userId === user.id) return true;
+    if (
+      order.customerEmail &&
+      normalizeEmail(order.customerEmail) === normalizeEmail(user.email)
+    ) {
+      return true;
+    }
+  }
+  if (verifiedVisitorId) {
+    if (
+      order.visitorId === verifiedVisitorId ||
+      order.userId === `visitor_${verifiedVisitorId}`
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function getMapsApiKey(): string {
@@ -136,6 +184,10 @@ function getMapsApiKey(): string {
     process.env.VITE_GOOGLE_MAPS_API_KEY ||
     ''
   );
+}
+
+function getClientPublicMapsApiKey(): string {
+  return (process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 }
 
 function isValidLatLng(lat: unknown, lng: unknown): boolean {
@@ -627,12 +679,53 @@ function getRedirectUri(req: Request): string {
 }
 
 export function createFusionApp() {
+  if (process.env.NODE_ENV === 'production' || isServerlessRuntime()) {
+    const missingProdSecrets: string[] = [];
+    if (!(process.env.SESSION_SECRET || '').trim()) missingProdSecrets.push('SESSION_SECRET');
+    if (!(process.env.CRON_SECRET || '').trim()) missingProdSecrets.push('CRON_SECRET');
+    if (missingProdSecrets.length > 0) {
+      console.warn(
+        `[Fusion Security] Missing production env vars: ${missingProdSecrets.join(', ')}. Configure them before public launch.`
+      );
+    }
+  }
+
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
   app.use(cookieParser());
-  app.use((_req: Request, res: Response, next: NextFunction) => {
+
+  // Security headers compatible with iframe preview
+  app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Permissions-Policy', 'geolocation=*, microphone=(self)');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (req.path.startsWith('/api') || req.path.startsWith('/auth')) {
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
+    }
+    next();
+  });
+
+  // CSRF check for cookie-authenticated API mutations
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/cron/cleanup') {
+      next();
+      return;
+    }
+    if (!verifySameOriginMutation(req)) {
+      recordAuditLog({
+        actorId: 'anonymous',
+        actorEmail: '',
+        actorRole: 'anonymous',
+        action: 'CSRF_ORIGIN_BLOCKED',
+        targetType: 'security',
+        outcome: 'denied',
+        details: `Blocked cross-origin ${req.method} ${req.path}`,
+      });
+      saveDatabase();
+      res.status(403).json({ error: 'Cross-origin request rejected.' });
+      return;
+    }
     next();
   });
 
@@ -643,8 +736,28 @@ export function createFusionApp() {
   });
 
   if (!isServerlessRuntime()) {
-    setInterval(pruneExpiredOrdersFromDb, 60 * 1000);
+    // Run automatic 72h retention cleanup periodically in persistent Node deployments
+    const timer = setInterval(pruneExpiredOrdersFromDb, 5 * 60 * 1000);
+    timer.unref();
   }
+
+  const authRateLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    keyPrefix: 'auth',
+    message: 'Too many authentication attempts. Please wait a minute.',
+  });
+  const orderRateLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+    keyPrefix: 'order',
+    message: 'Too many order submissions. Please wait a moment.',
+  });
+  const geoRateLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 50,
+    keyPrefix: 'geo',
+  });
 
   // --- HEALTH CHECK ---
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -659,8 +772,19 @@ export function createFusionApp() {
   app.get('/api/bootstrap', (req: Request, res: Response) => {
     pruneExpiredOrdersFromDb();
     const user = getAuthenticatedUser(req);
-    const visitorId = getVisitorId(req);
-    const ownerId = getEffectiveOwnerId(req, user);
+    let visitorId = getVerifiedVisitorId(req);
+    let issuedVisitorToken: string | undefined;
+
+    if (!user && !visitorId) {
+      visitorId = `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      issuedVisitorToken = setVisitorCookies(res, visitorId, req);
+    }
+
+    const ownerId = user
+      ? user.id
+      : visitorId
+      ? `visitor_${visitorId}`
+      : '';
 
     const userAddresses = ownerId
       ? db.addresses.filter((a) => a.userId === ownerId)
@@ -672,7 +796,7 @@ export function createFusionApp() {
           return (
             o.userId === user.id ||
             (Boolean(o.customerEmail) &&
-              o.customerEmail.toLowerCase() === user.email.toLowerCase())
+              normalizeEmail(o.customerEmail) === normalizeEmail(user.email))
           );
         }
         if (visitorId) {
@@ -696,17 +820,19 @@ export function createFusionApp() {
       restaurants: db.restaurants,
       reviews: DEMO_CUSTOMER_REVIEWS,
       settings: db.settings,
-      user,
+      user: user ? sanitizeUserForClient(user) : null,
+      visitorId: visitorId || undefined,
+      visitorToken: issuedVisitorToken,
       addresses: userAddresses,
       orders: userOrders,
       authConfig: {
+        firebaseConfigured: true,
         googleOAuthConfigured: isConfigured,
         googleClientId: isConfigured ? clientId : '',
-        adminEmailHint: ADMIN_EMAIL,
         callbackUrl: getRedirectUri(req),
       },
       mapsConfig: {
-        apiKey: getMapsApiKey(),
+        apiKey: getClientPublicMapsApiKey(),
       },
     });
   });
@@ -715,7 +841,6 @@ export function createFusionApp() {
   app.get('/api/time', (_req: Request, res: Response) => {
     const serverNowMs = Date.now();
     const operatingStatus = getRestaurantOperatingStatus(serverNowMs);
-    res.setHeader('Cache-Control', 'no-store');
     res.json({
       serverNowMs,
       operatingStatus,
@@ -723,7 +848,7 @@ export function createFusionApp() {
   });
 
   // --- GOOGLE OAUTH 2.0 AUTHENTICATION ---
-  app.get('/api/auth/google/url', (req: Request, res: Response) => {
+  app.get('/api/auth/google/url', authRateLimiter, (req: Request, res: Response) => {
     const { clientId, isConfigured } = getGoogleOAuthConfig();
     const redirectUri = getRedirectUri(req);
 
@@ -737,6 +862,13 @@ export function createFusionApp() {
       return;
     }
 
+    const stateToken = createOAuthStateToken();
+    appendSetCookieHeader(res, OAUTH_STATE_COOKIE_NAME, stateToken, {
+      httpOnly: true,
+      maxAgeMs: 10 * 60 * 1000,
+      req,
+    });
+
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -744,6 +876,7 @@ export function createFusionApp() {
       scope: 'openid email profile',
       access_type: 'offline',
       prompt: 'select_account',
+      state: stateToken,
     });
 
     res.json({
@@ -754,6 +887,14 @@ export function createFusionApp() {
 
   const oauthCallbackHandler = async (req: Request, res: Response) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const cookieState =
+      typeof req.cookies?.[OAUTH_STATE_COOKIE_NAME] === 'string'
+        ? req.cookies[OAUTH_STATE_COOKIE_NAME]
+        : '';
+
+    clearCookieHeader(res, OAUTH_STATE_COOKIE_NAME, { httpOnly: true, req });
+
     const { clientId, clientSecret, isConfigured } = getGoogleOAuthConfig();
     const redirectUri = getRedirectUri(req);
 
@@ -763,6 +904,34 @@ export function createFusionApp() {
           <body style="background:#0D0907;color:#F9F4EF;font-family:sans-serif;padding:2rem;text-align:center;">
             <h3>Google OAuth Configuration Required</h3>
             <p>Please configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your environment variables, or return to Fusion to order directly without signing in.</p>
+            <a href="/" style="color:#F26522;font-weight:bold;">Return to Fusion</a>
+          </body>
+        </html>
+      `);
+      return;
+    }
+
+    if (
+      !state ||
+      !cookieState ||
+      !timingSafeCompareStrings(state, cookieState) ||
+      !verifyOAuthStateToken(state)
+    ) {
+      recordAuditLog({
+        actorId: 'anonymous',
+        actorEmail: '',
+        actorRole: 'anonymous',
+        action: 'OAUTH_STATE_MISMATCH',
+        targetType: 'auth',
+        outcome: 'denied',
+        details: 'Rejected OAuth callback with missing or mismatched state token.',
+      });
+      await saveDatabaseAsync();
+      res.status(403).send(`
+        <html>
+          <body style="background:#0D0907;color:#F9F4EF;font-family:sans-serif;padding:2rem;text-align:center;">
+            <h3 style="color:#EF4444;">Invalid Sign-In State</h3>
+            <p>Your sign-in session could not be verified. Please return to Fusion and try again.</p>
             <a href="/" style="color:#F26522;font-weight:bold;">Return to Fusion</a>
           </body>
         </html>
@@ -807,10 +976,23 @@ export function createFusionApp() {
         picture?: string;
       };
 
-      const normalizedEmail = profile.email.toLowerCase();
-      let user = db.users.find((u) => u.email.toLowerCase() === normalizedEmail);
-      const role: 'customer' | 'admin' =
-        normalizedEmail === ADMIN_EMAIL ? 'admin' : 'customer';
+      const normalizedEmail = normalizeEmail(profile.email);
+      let user = db.users.find((u) => normalizeEmail(u.email) === normalizedEmail);
+      const nowIso = new Date().toISOString();
+
+      if (user?.disabled) {
+        await saveDatabaseAsync();
+        res.status(403).send(`
+          <html>
+            <body style="background:#0D0907;color:#F9F4EF;font-family:sans-serif;padding:2rem;text-align:center;">
+              <h3 style="color:#EF4444;">Account Disabled</h3>
+              <p>This account is currently disabled.</p>
+              <a href="/" style="color:#F26522;font-weight:bold;">Return to Fusion</a>
+            </body>
+          </html>
+        `);
+        return;
+      }
 
       if (!user) {
         user = {
@@ -819,44 +1001,44 @@ export function createFusionApp() {
           email: normalizedEmail,
           phone: '',
           avatar: profile.picture || '',
-          role,
+          role: 'customer',
           authProvider: 'google',
           favouriteDishIds: [],
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
+          lastActiveAt: nowIso,
         };
         db.users.push(user);
       } else {
         user.name = profile.name || user.name;
         user.avatar = profile.picture || user.avatar;
-        user.role = role;
+        user.role = 'customer';
+        user.permissions = undefined;
+        user.lastActiveAt = nowIso;
       }
 
       const sessionToken = createSignedSessionToken(user);
       db.sessions.push({
         token: sessionToken,
         userId: user.id,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         expiresAt: Date.now() + SESSION_DURATION_MS,
       });
-      saveDatabase();
+
+      await saveDatabaseAsync();
       setSessionCookie(res, sessionToken, req);
 
       const safeTokenJson = JSON.stringify(sessionToken);
-      const safeRedirectHref = JSON.stringify(`/?auth_token=${encodeURIComponent(sessionToken)}`);
 
       res.send(`
         <html>
           <body style="background:#0D0907;color:#F9F4EF;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
             <script>
               var token = ${safeTokenJson};
-              try {
-                localStorage.setItem('fusion_auth_token_v1', token);
-              } catch (e) {}
-              if (window.opener) {
-                window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', token: token }, '*');
+              if (window.opener && !window.opener.closed) {
+                window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', token: token }, window.location.origin);
                 window.close();
               } else {
-                window.location.href = ${safeRedirectHref};
+                window.location.href = '/';
               }
             </script>
             <div style="text-align:center;">
@@ -885,93 +1067,111 @@ export function createFusionApp() {
 
   app.get(['/auth/callback', '/auth/callback/'], oauthCallbackHandler);
 
-  // Persistent 75-day Google Email Session Sign-In
-  app.post('/api/auth/session-signin', (req: Request, res: Response) => {
-    const { email, name, phone } = req.body as {
-      email?: string;
-      name?: string;
-      phone?: string;
-    };
-
-    const cleanEmail = (email || '').trim().toLowerCase();
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      res.status(400).json({ error: 'Please enter a valid Google email address.' });
-      return;
-    }
-
-    const cleanName =
-      (name || '').trim() ||
-      cleanEmail
-        .split('@')[0]
-        .replace(/[._0-9]+/g, ' ')
-        .replace(/\b\w/g, (l) => l.toUpperCase()) ||
-      'Fusion Guest';
-
-    const role: 'customer' | 'admin' =
-      cleanEmail === ADMIN_EMAIL ? 'admin' : 'customer';
-
-    let user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
-    if (!user) {
-      user = {
-        id: `usr_${crypto.randomUUID().slice(0, 8)}`,
-        name: cleanName,
-        email: cleanEmail,
-        phone: (phone || '').trim(),
-        avatar: '',
-        role,
-        authProvider: 'google_workspace_session',
-        favouriteDishIds: [],
-        createdAt: new Date().toISOString(),
+  // Customer-only Session Sign-In (supports Firebase Google Sign-In & Customer Name/Email Sign-In; zero admin/owner roles)
+  app.post(
+    '/api/auth/session-signin',
+    authRateLimiter,
+    async (req: Request, res: Response) => {
+      const { email, name, phone, avatar, authProvider } = req.body as {
+        email?: string;
+        name?: string;
+        phone?: string;
+        avatar?: string;
+        authProvider?: string;
       };
-      db.users.push(user);
-    } else {
-      if (name && name.trim()) user.name = name.trim();
-      if (phone && phone.trim()) user.phone = phone.trim();
-      user.role = role;
+
+      const cleanEmail = normalizeEmail(email);
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid Google email address.' });
+        return;
+      }
+
+      const cleanName =
+        (name || '').trim() ||
+        cleanEmail
+          .split('@')[0]
+          .replace(/[._0-9]+/g, ' ')
+          .replace(/\b\w/g, (l) => l.toUpperCase()) ||
+        'Fusion Guest';
+
+      const cleanAvatar =
+        typeof avatar === 'string' && avatar.startsWith('https://')
+          ? avatar.slice(0, 1000)
+          : '';
+      const resolvedAuthProvider =
+        authProvider === 'google' ? 'google' : 'google_workspace_session';
+
+      const nowIso = new Date().toISOString();
+      let user = db.users.find((u) => normalizeEmail(u.email) === cleanEmail);
+      if (user?.disabled) {
+        res.status(403).json({ error: 'This customer account is disabled.' });
+        return;
+      }
+
+      if (!user) {
+        user = {
+          id: `usr_${crypto.randomUUID().slice(0, 8)}`,
+          name: cleanName.slice(0, 100),
+          email: cleanEmail,
+          phone: (phone || '').trim().slice(0, 30),
+          avatar: cleanAvatar,
+          role: 'customer',
+          authProvider: resolvedAuthProvider,
+          favouriteDishIds: [],
+          createdAt: nowIso,
+          lastActiveAt: nowIso,
+        };
+        db.users.push(user);
+      } else {
+        if (name && name.trim()) user.name = name.trim().slice(0, 100);
+        if (phone && phone.trim()) user.phone = phone.trim().slice(0, 30);
+        if (cleanAvatar) user.avatar = cleanAvatar;
+        user.role = 'customer';
+        user.permissions = undefined;
+        user.lastActiveAt = nowIso;
+      }
+
+      const sessionToken = createSignedSessionToken(user);
+      db.sessions.push({
+        token: sessionToken,
+        userId: user.id,
+        createdAt: nowIso,
+        expiresAt: Date.now() + SESSION_DURATION_MS,
+      });
+      await saveDatabaseAsync();
+      setSessionCookie(res, sessionToken, req);
+
+      const addresses = db.addresses.filter((a) => a.userId === user!.id);
+      const orders = pruneExpired24HourOrders(
+        db.orders.filter(
+          (o) =>
+            o.userId === user!.id ||
+            (Boolean(o.customerEmail) &&
+              normalizeEmail(o.customerEmail) === cleanEmail)
+        )
+      );
+
+      res.json({
+        user: sanitizeUserForClient(user),
+        token: sessionToken,
+        addresses,
+        orders,
+      });
     }
+  );
 
-    const sessionToken = createSignedSessionToken(user);
-    db.sessions.push({
-      token: sessionToken,
-      userId: user.id,
-      createdAt: new Date().toISOString(),
-      expiresAt: Date.now() + SESSION_DURATION_MS,
-    });
-    saveDatabase();
-    setSessionCookie(res, sessionToken, req);
-
-    const addresses = db.addresses.filter((a) => a.userId === user!.id);
-    const orders = pruneExpired24HourOrders(
-      db.orders.filter(
-        (o) =>
-          o.userId === user!.id ||
-          (Boolean(o.customerEmail) &&
-            o.customerEmail.toLowerCase() === user!.email.toLowerCase())
-      )
-    );
-
-    res.json({
-      user,
-      token: sessionToken,
-      addresses,
-      orders,
-    });
-  });
-
-  // Cookie Consent & Remember Visitor Endpoint
+  // Cookie Consent & Signed Anonymous Visitor Token Endpoint
   app.post('/api/auth/cookie-consent', (req: Request, res: Response) => {
-    const requestedVisitorId =
-      typeof req.body?.visitorId === 'string' ? req.body.visitorId.trim() : '';
-    const existingCookieVisitorId = getVisitorId(req);
+    const existingVerifiedId = getVerifiedVisitorId(req);
     const finalVisitorId =
-      requestedVisitorId ||
-      existingCookieVisitorId ||
+      existingVerifiedId ||
       `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
 
-    setVisitorCookies(res, finalVisitorId, req);
+    const visitorToken = setVisitorCookies(res, finalVisitorId, req);
     res.json({
       cookieAccepted: true,
       visitorId: finalVisitorId,
+      visitorToken,
     });
   });
 
@@ -987,13 +1187,13 @@ export function createFusionApp() {
         (o) =>
           o.userId === user.id ||
           (Boolean(o.customerEmail) &&
-            o.customerEmail.toLowerCase() === user.email.toLowerCase())
+            normalizeEmail(o.customerEmail) === normalizeEmail(user.email))
       )
     );
-    res.json({ user, addresses, orders });
+    res.json({ user: sanitizeUserForClient(user), addresses, orders });
   });
 
-  app.put('/api/auth/profile', (req: Request, res: Response) => {
+  app.put('/api/auth/profile', async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     if (!user) {
       res.status(401).json({ error: 'Authentication required' });
@@ -1005,30 +1205,36 @@ export function createFusionApp() {
       favouriteDishIds?: string[];
     };
     if (typeof name === 'string' && name.trim().length >= 1) {
-      user.name = name.trim();
+      user.name = name.trim().slice(0, 100);
     }
     if (typeof phone === 'string') {
-      user.phone = phone.trim();
+      user.phone = phone.trim().slice(0, 30);
     }
     if (Array.isArray(favouriteDishIds)) {
-      user.favouriteDishIds = favouriteDishIds;
+      user.favouriteDishIds = favouriteDishIds
+        .filter((id): id is string => typeof id === 'string')
+        .slice(0, 100);
     }
-    saveDatabase();
-    res.json({ user });
+    user.lastActiveAt = new Date().toISOString();
+    await saveDatabaseAsync();
+    res.json({ user: sanitizeUserForClient(user) });
   });
 
-  app.post('/api/auth/logout', (req: Request, res: Response) => {
-    const token =
-      req.headers.authorization?.replace('Bearer ', '').trim() ||
-      req.cookies?.[SESSION_COOKIE_NAME];
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
+    const bearerHeader = req.headers.authorization || '';
+    const bearerToken = bearerHeader.startsWith('Bearer ')
+      ? bearerHeader.slice(7).trim()
+      : '';
+    const token = bearerToken || req.cookies?.[SESSION_COOKIE_NAME];
     if (token) {
       revokeSessionToken(token);
+      await saveDatabaseAsync();
     }
     clearSessionCookie(res, req);
     res.json({ success: true });
   });
 
-  // --- SAVED ADDRESSES API ---
+  // --- SAVED ADDRESSES API (strictly isolated per user or HMAC-signed visitor) ---
   app.get('/api/addresses', (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     const ownerId = getEffectiveOwnerId(req, user);
@@ -1038,11 +1244,17 @@ export function createFusionApp() {
     res.json({ addresses });
   });
 
-  app.post('/api/addresses', (req: Request, res: Response) => {
+  app.post('/api/addresses', async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
-    const ownerId =
-      getEffectiveOwnerId(req, user) ||
-      `visitor_${crypto.randomUUID().slice(0, 8)}`;
+    let visitorId = getVerifiedVisitorId(req);
+    let issuedVisitorToken: string | undefined;
+
+    if (!user && !visitorId) {
+      visitorId = `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      issuedVisitorToken = setVisitorCookies(res, visitorId, req);
+    }
+
+    const ownerId = user ? user.id : `visitor_${visitorId}`;
 
     const {
       label = 'Home',
@@ -1059,15 +1271,15 @@ export function createFusionApp() {
       isDefault = true,
     } = req.body;
 
-    const finalRecipient = (recipientName || user?.name || 'Customer').trim();
+    const finalRecipient = String(recipientName || user?.name || 'Customer').trim().slice(0, 100);
     const validation = validateIndianAddress({
       recipientName: finalRecipient,
-      phone,
-      houseDetails,
-      streetLocality: streetLocality || rawFormatted,
-      city,
-      pinCode,
-      formattedAddress: rawFormatted,
+      phone: typeof phone === 'string' ? phone : '',
+      houseDetails: typeof houseDetails === 'string' ? houseDetails : '',
+      streetLocality: String(streetLocality || rawFormatted || ''),
+      city: typeof city === 'string' ? city : '',
+      pinCode: typeof pinCode === 'string' ? pinCode : '',
+      formattedAddress: typeof rawFormatted === 'string' ? rawFormatted : '',
     });
 
     if (!validation.valid) {
@@ -1082,13 +1294,15 @@ export function createFusionApp() {
     }
 
     const formattedAddress =
-      rawFormatted.trim() ||
+      String(rawFormatted || '').trim() ||
       [
-        houseDetails.trim(),
-        streetLocality.trim(),
-        city.trim()
-          ? `${city.trim()}${pinCode.trim() ? ` - ${pinCode.trim()}` : ''}`
-          : pinCode.trim(),
+        String(houseDetails || '').trim(),
+        String(streetLocality || '').trim(),
+        String(city || '').trim()
+          ? `${String(city || '').trim()}${
+              String(pinCode || '').trim() ? ` - ${String(pinCode || '').trim()}` : ''
+            }`
+          : String(pinCode || '').trim(),
       ]
         .filter(Boolean)
         .join(', ');
@@ -1100,59 +1314,75 @@ export function createFusionApp() {
       Number.isFinite(parsedLng) &&
       !(Math.abs(parsedLat) < 1e-6 && Math.abs(parsedLng) < 1e-6);
 
+    const nowIso = new Date().toISOString();
     const newAddr: SavedAddress = {
       id: `addr_${crypto.randomUUID().slice(0, 8)}`,
       userId: ownerId,
+      visitorId: !user ? visitorId : undefined,
       label: ['Home', 'Work', 'Other'].includes(label) ? label : 'Home',
       recipientName: finalRecipient,
-      phone: (phone || user?.phone || '').trim(),
-      houseDetails: houseDetails.trim(),
-      streetLocality: (streetLocality || formattedAddress).trim(),
-      landmark: landmark.trim(),
-      city: city.trim(),
-      pinCode: pinCode.trim(),
-      formattedAddress,
+      phone: String(phone || user?.phone || '').trim().slice(0, 30),
+      houseDetails: String(houseDetails || '').trim().slice(0, 200),
+      streetLocality: String(streetLocality || formattedAddress).trim().slice(0, 300),
+      landmark: String(landmark || '').trim().slice(0, 200),
+      city: String(city || '').trim().slice(0, 100),
+      pinCode: String(pinCode || '').trim().slice(0, 20),
+      formattedAddress: formattedAddress.slice(0, 500),
       lat: hasValidCoords ? parsedLat : 0,
       lng: hasValidCoords ? parsedLng : 0,
       isDefault: Boolean(isDefault),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
-    if (user && !user.phone && newAddr.phone) {
-      user.phone = newAddr.phone;
+    if (user) {
+      user.lastActiveAt = nowIso;
+      if (!user.phone && newAddr.phone) {
+        user.phone = newAddr.phone;
+      }
     }
 
     db.addresses.push(newAddr);
-    saveDatabase();
+    await saveDatabaseAsync();
     res.status(201).json({
       address: newAddr,
       addresses: db.addresses.filter((a) => a.userId === ownerId),
+      visitorId: !user ? visitorId : undefined,
+      visitorToken: issuedVisitorToken,
     });
   });
 
-  app.put('/api/addresses/:id', (req: Request, res: Response) => {
+  app.put('/api/addresses/:id', async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     const ownerId = getEffectiveOwnerId(req, user);
-    const addr = db.addresses.find(
-      (a) => a.id === req.params.id && Boolean(ownerId) && a.userId === ownerId
-    );
-    if (!addr) {
+    if (!ownerId) {
+      res.status(401).json({ error: 'Authentication or active visitor session required.' });
+      return;
+    }
+
+    const existing = db.addresses.find((a) => a.id === req.params.id);
+    if (!existing) {
       res.status(404).json({ error: 'Address not found' });
+      return;
+    }
+    if (existing.userId !== ownerId) {
+      res.status(403).json({ error: 'Access Denied: You can only update your own address.' });
       return;
     }
 
     const {
-      label = addr.label,
-      recipientName = addr.recipientName,
-      phone = addr.phone,
-      houseDetails = addr.houseDetails,
-      streetLocality = addr.streetLocality,
-      landmark = addr.landmark,
-      city = addr.city,
-      pinCode = addr.pinCode,
-      formattedAddress = addr.formattedAddress,
-      lat = addr.lat,
-      lng = addr.lng,
-      isDefault = addr.isDefault,
+      label = existing.label,
+      recipientName = existing.recipientName,
+      phone = existing.phone,
+      houseDetails = existing.houseDetails,
+      streetLocality = existing.streetLocality,
+      landmark = existing.landmark,
+      city = existing.city,
+      pinCode = existing.pinCode,
+      formattedAddress = existing.formattedAddress,
+      lat = existing.lat,
+      lng = existing.lng,
+      isDefault = existing.isDefault,
     } = req.body;
 
     if (isDefault) {
@@ -1161,46 +1391,55 @@ export function createFusionApp() {
       });
     }
 
-    addr.label = label;
-    addr.recipientName = recipientName.trim();
-    addr.phone = (phone || '').trim();
-    addr.houseDetails = houseDetails.trim();
-    addr.streetLocality = streetLocality.trim();
-    addr.landmark = landmark.trim();
-    addr.city = city.trim();
-    addr.pinCode = pinCode.trim();
-    addr.formattedAddress =
-      formattedAddress.trim() ||
-      [addr.houseDetails, addr.streetLocality, addr.city, addr.pinCode]
+    existing.label = ['Home', 'Work', 'Other'].includes(label) ? label : existing.label;
+    existing.recipientName = String(recipientName).trim().slice(0, 100);
+    existing.phone = String(phone || '').trim().slice(0, 30);
+    existing.houseDetails = String(houseDetails).trim().slice(0, 200);
+    existing.streetLocality = String(streetLocality).trim().slice(0, 300);
+    existing.landmark = String(landmark).trim().slice(0, 200);
+    existing.city = String(city).trim().slice(0, 100);
+    existing.pinCode = String(pinCode).trim().slice(0, 20);
+    existing.formattedAddress =
+      String(formattedAddress).trim().slice(0, 500) ||
+      [existing.houseDetails, existing.streetLocality, existing.city, existing.pinCode]
         .filter(Boolean)
         .join(', ');
-    addr.lat = Number(lat) || addr.lat;
-    addr.lng = Number(lng) || addr.lng;
-    addr.isDefault = Boolean(isDefault);
+    existing.lat = Number(lat) || existing.lat;
+    existing.lng = Number(lng) || existing.lng;
+    existing.isDefault = Boolean(isDefault);
+    existing.updatedAt = new Date().toISOString();
 
-    saveDatabase();
+    await saveDatabaseAsync();
     res.json({
-      address: addr,
+      address: existing,
       addresses: db.addresses.filter((a) => a.userId === ownerId),
     });
   });
 
-  app.delete('/api/addresses/:id', (req: Request, res: Response) => {
+  app.delete('/api/addresses/:id', async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
     const ownerId = getEffectiveOwnerId(req, user);
+    if (!ownerId) {
+      res.status(401).json({ error: 'Authentication or active visitor session required.' });
+      return;
+    }
+    const existing = db.addresses.find((a) => a.id === req.params.id);
+    if (existing && existing.userId !== ownerId) {
+      res.status(403).json({ error: 'Access Denied: You can only delete your own address.' });
+      return;
+    }
+
     db.addresses = db.addresses.filter(
-      (a) => !(a.id === req.params.id && Boolean(ownerId) && a.userId === ownerId)
+      (a) => !(a.id === req.params.id && a.userId === ownerId)
     );
-    saveDatabase();
+    await saveDatabaseAsync();
     res.json({
-      addresses: ownerId
-        ? db.addresses.filter((a) => a.userId === ownerId)
-        : [],
+      addresses: db.addresses.filter((a) => a.userId === ownerId),
     });
   });
 
   // --- SMART REVERSE GEOCODING PROXY ---
-  app.get('/api/geocode/reverse', async (req: Request, res: Response) => {
+  app.get('/api/geocode/reverse', geoRateLimiter, async (req: Request, res: Response) => {
     const lat = parseFloat(String(req.query.lat ?? 'NaN'));
     const lng = parseFloat(String(req.query.lng ?? 'NaN'));
     const apiKey = getMapsApiKey();
@@ -1384,7 +1623,7 @@ export function createFusionApp() {
   });
 
   // --- APPROXIMATE IP LOCATION FALLBACK ---
-  app.get('/api/geocode/ip-location', async (req: Request, res: Response) => {
+  app.get('/api/geocode/ip-location', geoRateLimiter, async (req: Request, res: Response) => {
     const rawForwarded = String(req.headers['x-forwarded-for'] || '');
     const candidateIps = [
       ...rawForwarded.split(',').map((s) => s.trim()),
@@ -1475,7 +1714,7 @@ export function createFusionApp() {
   });
 
   // --- GOOGLE MAPS SHARE LINK / COORDINATES RESOLVER ---
-  app.post('/api/geocode/resolve-link', async (req: Request, res: Response) => {
+  app.post('/api/geocode/resolve-link', geoRateLimiter, async (req: Request, res: Response) => {
     const input = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
     if (!input || input.length > 1000) {
       res.status(400).json({ error: 'Please paste a valid Google Maps link or coordinates.' });
@@ -1493,7 +1732,7 @@ export function createFusionApp() {
   });
 
   // --- SMART DELIVERY DISTANCE & MINIMUM ORDER CHECK ---
-  app.post('/api/delivery/check', async (req: Request, res: Response) => {
+  app.post('/api/delivery/check', geoRateLimiter, async (req: Request, res: Response) => {
     const rawSubtotal = Number(req.body?.subtotal ?? 0);
     const subtotal = Number.isFinite(rawSubtotal) ? Math.max(0, rawSubtotal) : 0;
     const rawLat = req.body?.lat;
@@ -1577,8 +1816,16 @@ export function createFusionApp() {
   >();
 
   // --- ORDERS API ---
-  app.post('/api/orders', async (req: Request, res: Response) => {
+  app.post('/api/orders', orderRateLimiter, async (req: Request, res: Response) => {
     pruneExpiredOrdersFromDb();
+
+    if (!db.settings.isAcceptingOrders) {
+      res.status(403).json({
+        code: 'ORDERING_PAUSED',
+        error: 'Online ordering is temporarily paused by Fusion Restaurant.',
+      });
+      return;
+    }
 
     const serverNowMs = Date.now();
     const operatingStatus = getRestaurantOperatingStatus(serverNowMs);
@@ -1593,19 +1840,20 @@ export function createFusionApp() {
     }
 
     const user = getAuthenticatedUser(req);
-    const visitorId =
-      (typeof req.body?.visitorId === 'string' && req.body.visitorId.trim()) ||
-      getVisitorId(req);
-    const ownerId = user
-      ? user.id
-      : visitorId
-      ? `visitor_${visitorId}`
-      : `anon_${crypto.randomUUID().slice(0, 8)}`;
+    let visitorId = getVerifiedVisitorId(req);
+    let issuedVisitorToken: string | undefined;
+
+    if (!user && !visitorId) {
+      visitorId = `vis_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      issuedVisitorToken = setVisitorCookies(res, visitorId, req);
+    }
+
+    const ownerId = user ? user.id : `visitor_${visitorId}`;
 
     const {
       customerName: rawCustomerName,
       customerPhone: rawCustomerPhone = '',
-      adminWhatsappNumber: rawAdminWhatsappNumber = '',
+      adminWhatsappNumber: rawAdminWhatsappNumber,
       items,
       addressId,
       addressText: rawAddressText,
@@ -1616,6 +1864,25 @@ export function createFusionApp() {
       estimatedDeliveryMinutes: requestedDeliveryMins,
       clientOrderKey: rawClientOrderKey = '',
     } = req.body;
+
+    // Never allow client requests to overwrite or redirect the official WhatsApp number
+    if (
+      rawAdminWhatsappNumber !== undefined &&
+      String(rawAdminWhatsappNumber || '').trim() !== ''
+    ) {
+      const attempted = normalizeWhatsAppNumber(String(rawAdminWhatsappNumber));
+      if (attempted && attempted !== db.settings.whatsappNumber) {
+        recordAuditLog({
+          actorId: user?.id || ownerId,
+          actorEmail: user?.email || '',
+          actorRole: user?.role || 'anonymous',
+          action: 'WHATSAPP_REDIRECT_OVERRIDE_IGNORED',
+          targetType: 'security',
+          outcome: 'denied',
+          details: `Blocked attempt in /api/orders to supply WhatsApp number ${attempted}; enforced server setting.`,
+        });
+      }
+    }
 
     const cleanClientOrderKey =
       typeof rawClientOrderKey === 'string'
@@ -1638,6 +1905,8 @@ export function createFusionApp() {
             order: existingOrder,
             whatsappUrl: existingOrder.whatsappUrl,
             whatsappMessage: existingOrder.whatsappMessage,
+            visitorId: !user ? visitorId : undefined,
+            visitorToken: issuedVisitorToken,
             duplicatePrevented: true,
             whatsappConfigured:
               Boolean(db.settings.whatsappNumber) &&
@@ -1648,24 +1917,16 @@ export function createFusionApp() {
       }
     }
 
-    const normalizedIncomingAdminNumber = normalizeWhatsAppNumber(
-      String(rawAdminWhatsappNumber || '')
-    );
-    if (normalizedIncomingAdminNumber) {
-      db.settings.whatsappNumber = normalizedIncomingAdminNumber;
-    }
-
-    if (!Array.isArray(items) || items.length === 0) {
+    if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
       res.status(400).json({ error: 'Please select at least one food item.' });
       return;
     }
 
-    const customerName = (
-      rawCustomerName ||
-      addressPayload?.recipientName ||
-      user?.name ||
-      ''
-    ).trim();
+    const customerName = String(
+      rawCustomerName || addressPayload?.recipientName || user?.name || ''
+    )
+      .trim()
+      .slice(0, 100);
 
     if (!customerName) {
       res.status(400).json({
@@ -1677,6 +1938,14 @@ export function createFusionApp() {
     let deliveryAddress: SavedAddress | undefined = addressId
       ? db.addresses.find((a) => a.id === addressId && a.userId === ownerId)
       : undefined;
+
+    if (addressId && !deliveryAddress) {
+      const foreignAddr = db.addresses.find((a) => a.id === addressId);
+      if (foreignAddr) {
+        res.status(403).json({ error: 'Access Denied: Address does not belong to you.' });
+        return;
+      }
+    }
 
     const candidateAddressText =
       String(rawAddressText || '').trim() ||
@@ -1729,15 +1998,17 @@ export function createFusionApp() {
       }
     }
 
+    const nowIso = new Date().toISOString();
+
     if (!deliveryAddress && rawAddressText && String(rawAddressText).trim().length >= 3) {
-      const cleanAddressText = String(rawAddressText).trim();
+      const cleanAddressText = String(rawAddressText).trim().slice(0, 500);
       deliveryAddress = {
         id: `addr_${crypto.randomUUID().slice(0, 8)}`,
         userId: ownerId,
-        visitorId: visitorId || undefined,
+        visitorId: !user ? visitorId : undefined,
         label: 'Home',
         recipientName: customerName,
-        phone: String(rawCustomerPhone || user?.phone || '').trim(),
+        phone: String(rawCustomerPhone || user?.phone || '').trim().slice(0, 30),
         houseDetails: '',
         streetLocality: cleanAddressText,
         landmark: '',
@@ -1747,17 +2018,19 @@ export function createFusionApp() {
         lat: resolvedCustomerCoords?.lat ?? 0,
         lng: resolvedCustomerCoords?.lng ?? 0,
         isDefault: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
       db.addresses.push(deliveryAddress);
     } else if (!deliveryAddress && addressPayload) {
       const validation = validateIndianAddress({
         recipientName: customerName,
-        phone: addressPayload.phone,
-        houseDetails: addressPayload.houseDetails,
-        streetLocality: addressPayload.streetLocality,
-        city: addressPayload.city,
-        pinCode: addressPayload.pinCode,
-        formattedAddress: addressPayload.formattedAddress,
+        phone: typeof addressPayload.phone === 'string' ? addressPayload.phone : '',
+        houseDetails: typeof addressPayload.houseDetails === 'string' ? addressPayload.houseDetails : '',
+        streetLocality: typeof addressPayload.streetLocality === 'string' ? addressPayload.streetLocality : '',
+        city: typeof addressPayload.city === 'string' ? addressPayload.city : '',
+        pinCode: typeof addressPayload.pinCode === 'string' ? addressPayload.pinCode : '',
+        formattedAddress: typeof addressPayload.formattedAddress === 'string' ? addressPayload.formattedAddress : '',
       });
       if (!validation.valid) {
         res.status(400).json({
@@ -1767,12 +2040,12 @@ export function createFusionApp() {
         return;
       }
       const formattedAddr =
-        addressPayload.formattedAddress?.trim() ||
+        String(addressPayload.formattedAddress || '').trim() ||
         [
-          addressPayload.houseDetails?.trim(),
-          addressPayload.streetLocality?.trim(),
-          addressPayload.city?.trim(),
-          addressPayload.pinCode?.trim(),
+          String(addressPayload.houseDetails || '').trim(),
+          String(addressPayload.streetLocality || '').trim(),
+          String(addressPayload.city || '').trim(),
+          String(addressPayload.pinCode || '').trim(),
         ]
           .filter(Boolean)
           .join(', ');
@@ -1780,19 +2053,27 @@ export function createFusionApp() {
       deliveryAddress = {
         id: `addr_${crypto.randomUUID().slice(0, 8)}`,
         userId: ownerId,
-        visitorId: visitorId || undefined,
-        label: addressPayload.label || 'Home',
+        visitorId: !user ? visitorId : undefined,
+        label: ['Home', 'Work', 'Other'].includes(addressPayload.label)
+          ? addressPayload.label
+          : 'Home',
         recipientName: customerName,
-        phone: (addressPayload.phone || rawCustomerPhone || user?.phone || '').trim(),
-        houseDetails: (addressPayload.houseDetails || '').trim(),
-        streetLocality: (addressPayload.streetLocality || formattedAddr).trim(),
-        landmark: (addressPayload.landmark || '').trim(),
-        city: (addressPayload.city || '').trim(),
-        pinCode: (addressPayload.pinCode || '').trim(),
-        formattedAddress: formattedAddr,
+        phone: String(addressPayload.phone || rawCustomerPhone || user?.phone || '')
+          .trim()
+          .slice(0, 30),
+        houseDetails: String(addressPayload.houseDetails || '').trim().slice(0, 200),
+        streetLocality: String(addressPayload.streetLocality || formattedAddr)
+          .trim()
+          .slice(0, 300),
+        landmark: String(addressPayload.landmark || '').trim().slice(0, 200),
+        city: String(addressPayload.city || '').trim().slice(0, 100),
+        pinCode: String(addressPayload.pinCode || '').trim().slice(0, 20),
+        formattedAddress: formattedAddr.slice(0, 500),
         lat: resolvedCustomerCoords?.lat ?? 0,
         lng: resolvedCustomerCoords?.lng ?? 0,
         isDefault: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
       db.addresses.push(deliveryAddress);
     }
@@ -1804,83 +2085,121 @@ export function createFusionApp() {
       return;
     }
 
+    // Authoritative server-side pricing validation — ignores client-supplied unitPrice/totals
     let computedDeliveryMinutes = Number(requestedDeliveryMins) || 0;
+    const validatedOrderItems: OrderRecord['items'] = [];
 
-    const orderItems = items.map((item: any) => {
-      const dish = db.dishes.find((d) => d.id === item.dishId);
-      const restaurant = dish
-        ? db.restaurants.find((r) => r.id === dish.restaurantId)
-        : undefined;
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        res.status(400).json({ error: 'Invalid order item entry.' });
+        return;
+      }
+      const dishId = String(rawItem.dishId || '').trim();
+      const rawQty = Number(rawItem.quantity);
+      if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 50 || Math.floor(rawQty) !== rawQty) {
+        res.status(400).json({ error: 'Item quantity must be between 1 and 50.' });
+        return;
+      }
+      const quantity = rawQty;
+
+      const specialItem = SERVER_SPECIAL_ITEMS[dishId];
+      if (specialItem) {
+        validatedOrderItems.push({
+          dishId: specialItem.id,
+          dishName: specialItem.name,
+          isVeg: specialItem.isVeg,
+          quantity,
+          unitPrice: specialItem.price,
+          lineTotal: specialItem.price * quantity,
+          image: specialItem.image,
+          customizationSummary: String(rawItem.customizationSummary || '').slice(0, 200),
+        });
+        continue;
+      }
+
+      const dish = db.dishes.find((d) => d.id === dishId);
+      if (!dish) {
+        res.status(400).json({ error: `Unknown menu item: ${dishId || 'empty'}` });
+        return;
+      }
+      if (!dish.available) {
+        res.status(400).json({ error: `${dish.name} is currently unavailable.` });
+        return;
+      }
+
+      const restaurant = db.restaurants.find((r) => r.id === dish.restaurantId);
       if (!computedDeliveryMinutes) {
         computedDeliveryMinutes = parseDeliveryMinutes(
-          dish?.prepTimeMinutes || restaurant?.deliveryEstimate,
+          dish.prepTimeMinutes || restaurant?.deliveryEstimate,
           30
         );
       }
 
-      const requestedPrice = Number(item.unitPrice);
-      let unitPrice: number;
-      if (dish) {
-        const baseMin = Math.min(
-          dish.price,
-          typeof dish.halfPrice === 'number' && dish.halfPrice > 0
-            ? dish.halfPrice
-            : dish.price
-        );
-        const baseMax = Math.max(
-          dish.price,
-          typeof dish.fullPrice === 'number' && dish.fullPrice > 0
-            ? dish.fullPrice
-            : dish.price
-        );
-        const maxExtraCheese = dish.customizationConfig?.allowExtraCheese
-          ? dish.customizationConfig.extraCheesePrice || 40
-          : 0;
-        const maxAddons = (dish.customizationConfig?.availableAddons || []).reduce(
-          (acc, addon) => acc + Math.max(0, Number(addon.price) || 0),
-          0
-        );
-        const canonicalUpperBound = baseMax + maxExtraCheese + maxAddons;
+      const requestedPortion =
+        rawItem.portion === 'Half' || rawItem.portion === 'Full'
+          ? (rawItem.portion as 'Half' | 'Full')
+          : undefined;
+      const portion =
+        requestedPortion ||
+        (typeof dish.halfPrice === 'number' && typeof dish.fullPrice === 'number'
+          ? ('Half' as const)
+          : undefined);
 
-        if (
-          Number.isFinite(requestedPrice) &&
-          requestedPrice >= baseMin &&
-          requestedPrice <= canonicalUpperBound
-        ) {
-          unitPrice = Math.round(requestedPrice);
-        } else {
-          unitPrice = dish.price;
-        }
-      } else if (item.dishId === 'extra-cheese-naan') {
-        unitPrice = 99;
-      } else {
-        unitPrice = Math.max(1, Math.round(Number(item.unitPrice) || 199));
-      }
-
-      const quantity = Math.min(
-        50,
-        Math.max(1, Math.floor(Number(item.quantity) || 1))
+      const extraCheese = Boolean(
+        rawItem.extraCheese && dish.customizationConfig?.allowExtraCheese
       );
-      return {
-        dishId: dish?.id || item.dishId || 'custom-dish',
-        dishName: dish?.name || item.dishName || 'Fusion Dish',
-        isVeg: Boolean(dish?.isVeg ?? item.isVeg ?? true),
+
+      const requestedAddonIds: string[] = Array.isArray(rawItem.selectedAddonIds)
+        ? rawItem.selectedAddonIds.filter((id: unknown): id is string => typeof id === 'string')
+        : [];
+      const availableAddons = dish.customizationConfig?.availableAddons || [];
+      const selectedAddons = availableAddons.filter((addon) =>
+        requestedAddonIds.includes(addon.id)
+      );
+
+      const spiceLevel =
+        rawItem.spiceLevel &&
+        ['Mild', 'Medium', 'Spicy', 'Extra Fiery'].includes(String(rawItem.spiceLevel))
+          ? rawItem.spiceLevel
+          : undefined;
+
+      const customization = {
+        portion,
+        spiceLevel,
+        extraCheese,
+        selectedAddons,
+        specialInstructions:
+          typeof rawItem.itemInstructions === 'string'
+            ? rawItem.itemInstructions.trim().slice(0, 140)
+            : undefined,
+      };
+
+      const unitPrice = calculateItemUnitPrice(dish, customization);
+      const summary =
+        formatCustomizationSummary(customization) ||
+        String(rawItem.customizationSummary || '').slice(0, 200);
+
+      validatedOrderItems.push({
+        dishId: dish.id,
+        dishName: dish.name,
+        isVeg: Boolean(dish.isVeg),
         quantity,
         unitPrice,
         lineTotal: unitPrice * quantity,
-        image: dish?.image || item.image || INITIAL_DISHES[0].image,
-        customizationSummary: String(item.customizationSummary || '').slice(
-          0,
-          200
-        ),
-      };
-    });
+        image: dish.image,
+        customizationSummary: summary.slice(0, 200),
+        portion,
+        extraCheese: extraCheese || undefined,
+        selectedAddonIds:
+          selectedAddons.length > 0 ? selectedAddons.map((a) => a.id) : undefined,
+      });
+    }
 
     if (!computedDeliveryMinutes) {
       computedDeliveryMinutes = 30;
     }
 
-    const subtotal = orderItems.reduce((sum, i) => sum + i.lineTotal, 0);
+    const subtotal = validatedOrderItems.reduce((sum, i) => sum + i.lineTotal, 0);
 
     let verifiedDistanceKm: number | null = null;
     let verifiedDistanceSource: string | undefined;
@@ -1894,6 +2213,7 @@ export function createFusionApp() {
       verifiedDistanceSource = road.source;
       deliveryAddress.lat = resolvedCustomerCoords.lat;
       deliveryAddress.lng = resolvedCustomerCoords.lng;
+      deliveryAddress.updatedAt = nowIso;
     }
 
     const eligibility = evaluateDeliveryEligibility({
@@ -1911,41 +2231,58 @@ export function createFusionApp() {
       return;
     }
 
-    const deliveryFee = isDirectOrder
+    // Direct Order supports at most 1 main dish (+ optional Extra Cheese Naan upsell)
+    const isGenuineDirectOrder =
+      Boolean(isDirectOrder) &&
+      validatedOrderItems.length <= 2 &&
+      validatedOrderItems.filter((i) => i.dishId !== 'extra-cheese-naan').length <= 1;
+
+    const deliveryFee = isGenuineDirectOrder
       ? 0
       : subtotal >= db.settings.freeDeliveryThreshold
       ? 0
       : db.settings.defaultDeliveryFee;
-    const tax = isDirectOrder
+    const tax = isGenuineDirectOrder
       ? 0
       : Math.round((subtotal * db.settings.taxRatePercent) / 100);
     const discount = 0;
     const total = subtotal + deliveryFee + tax - discount;
 
+    const isOnlineUpiPayment =
+      paymentMethod === 'Online Payment (UPI)' ||
+      paymentMethod === 'UPI Instant Pay';
+    if (isOnlineUpiPayment && !db.settings.upiEnabled) {
+      res.status(400).json({ error: 'Online UPI payment is currently disabled.' });
+      return;
+    }
+    if (!isOnlineUpiPayment && !db.settings.codEnabled) {
+      res.status(400).json({ error: 'Cash on Delivery is currently disabled.' });
+      return;
+    }
+
     let orderId = `FSN-${crypto.randomInt(100000, 999999)}`;
     while (db.orders.some((o) => o.id === orderId)) {
       orderId = `FSN-${crypto.randomInt(100000, 999999)}`;
     }
-    const customerPhone = (
-      rawCustomerPhone ||
-      deliveryAddress.phone ||
-      user?.phone ||
-      ''
-    ).trim();
+    const customerPhone = String(
+      rawCustomerPhone || deliveryAddress.phone || user?.phone || ''
+    )
+      .trim()
+      .slice(0, 30);
 
-    const isOnlineUpiPayment =
-      paymentMethod === 'Online Payment (UPI)' ||
-      paymentMethod === 'UPI Instant Pay';
     const normalizedPaymentMethod = isOnlineUpiPayment
       ? 'Online Payment (UPI)'
       : 'Cash on Delivery';
 
-    const nowIso = new Date().toISOString();
+    const cleanSpecialInstructions = String(specialInstructions || '')
+      .trim()
+      .slice(0, 400);
+
     const whatsappMessage = generateWhatsAppOrderMessage({
       orderId,
       customerName,
       customerPhone,
-      items: orderItems.map((i) => ({
+      items: validatedOrderItems.map((i) => ({
         name: i.dishName,
         quantity: i.quantity,
         unitPrice: i.unitPrice,
@@ -1953,7 +2290,7 @@ export function createFusionApp() {
       })),
       address: deliveryAddress,
       deliveryDistanceKm: verifiedDistanceKm,
-      specialInstructions,
+      specialInstructions: cleanSpecialInstructions,
       subtotal,
       deliveryFee,
       tax,
@@ -1964,27 +2301,30 @@ export function createFusionApp() {
       orderDate: nowIso,
     });
 
+    // Always use authoritative server-controlled official restaurant WhatsApp number
     const whatsappUrl = buildWhatsAppClickToChatUrl(
       db.settings.whatsappNumber,
       whatsappMessage
     );
+
     const newOrder: OrderRecord = {
       id: orderId,
       userId: ownerId,
-      visitorId: visitorId || undefined,
+      visitorId: !user ? visitorId : undefined,
       hiddenFromHistory: false,
       customerName,
       customerEmail: user?.email || '',
       customerPhone: customerPhone || 'Not required (Direct Order)',
-      items: orderItems,
+      items: validatedOrderItems,
       address: deliveryAddress,
-      specialInstructions: specialInstructions.trim(),
+      specialInstructions: cleanSpecialInstructions,
       subtotal,
       deliveryFee,
       tax,
       discount,
       total,
       paymentMethod: normalizedPaymentMethod,
+      // Payment verification strictly controlled by authorized staff/owner
       paymentStatus: 'Pending Collection',
       paymentVerificationStatus: isOnlineUpiPayment
         ? 'Awaiting Payment Screenshot'
@@ -2013,6 +2353,10 @@ export function createFusionApp() {
       ],
     };
 
+    if (user) {
+      user.lastActiveAt = nowIso;
+    }
+
     db.orders.unshift(newOrder);
     if (cleanClientOrderKey) {
       recentOrderSubmissionKeys.set(`${ownerId}::${cleanClientOrderKey}`, {
@@ -2020,12 +2364,14 @@ export function createFusionApp() {
         createdAtMs: serverNowMs,
       });
     }
-    saveDatabase();
+    await saveDatabaseAsync();
 
     res.status(201).json({
       order: newOrder,
       whatsappUrl,
       whatsappMessage,
+      visitorId: !user ? visitorId : undefined,
+      visitorToken: issuedVisitorToken,
       eligibility,
       whatsappConfigured:
         Boolean(db.settings.whatsappNumber) &&
@@ -2033,14 +2379,43 @@ export function createFusionApp() {
     });
   });
 
-  app.delete('/api/orders/:id/history', (req: Request, res: Response) => {
+  app.delete('/api/orders/:id/history', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    const verifiedVisitorId = getVerifiedVisitorId(req);
+
+    if (!user && !verifiedVisitorId) {
+      res.status(401).json({ error: 'Authentication or active visitor session required.' });
+      return;
+    }
+
     const order = db.orders.find(
       (o) => o.id.toLowerCase() === req.params.id.toLowerCase()
     );
-    if (order) {
-      order.hiddenFromHistory = true;
-      saveDatabase();
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
     }
+
+    if (!canAccessOrder(order, user, verifiedVisitorId)) {
+      recordAuditLog({
+        actorId: user?.id || `visitor_${verifiedVisitorId}`,
+        actorEmail: user?.email || '',
+        actorRole: user?.role || 'anonymous',
+        action: 'CROSS_CUSTOMER_ORDER_HIDE_BLOCKED',
+        targetType: 'order',
+        targetId: order.id,
+        outcome: 'denied',
+        details: `Blocked attempt to hide order ${order.id} owned by another customer.`,
+      });
+      await saveDatabaseAsync();
+      res.status(403).json({
+        error: 'Access Denied: You can only manage your own order history.',
+      });
+      return;
+    }
+
+    order.hiddenFromHistory = true;
+    await saveDatabaseAsync();
     res.json({
       success: true,
       orderId: req.params.id,
@@ -2049,326 +2424,138 @@ export function createFusionApp() {
     });
   });
 
-  app.get('/api/orders/:id', (req: Request, res: Response) => {
+  app.get('/api/orders/:id', async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    const verifiedVisitorId = getVerifiedVisitorId(req);
+
     const order = db.orders.find(
       (o) => o.id.toLowerCase() === req.params.id.toLowerCase()
     );
     if (!order) {
+      if (!user && !verifiedVisitorId) {
+        res.status(401).json({
+          error: 'Please sign in or use the browser you ordered from to track orders.',
+        });
+        return;
+      }
       res.status(404).json({ error: 'Order not found. Please check your Order ID.' });
       return;
     }
+
+    if (!canAccessOrder(order, user, verifiedVisitorId)) {
+      recordAuditLog({
+        actorId: user?.id || (verifiedVisitorId ? `visitor_${verifiedVisitorId}` : 'anonymous'),
+        actorEmail: user?.email || '',
+        actorRole: user?.role || 'anonymous',
+        action: 'CROSS_CUSTOMER_ORDER_READ_BLOCKED',
+        targetType: 'order',
+        targetId: order.id,
+        outcome: 'denied',
+        details: `Blocked unauthorized read of order ${order.id}.`,
+      });
+      await saveDatabaseAsync();
+      res.status(403).json({
+        error: 'Access Denied: You can only view and track your own orders.',
+      });
+      return;
+    }
+
     res.json({ order });
   });
 
-  // --- ADMIN RBAC MIDDLEWARE ---
-  const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+  // --- BLOCK PUBLIC WHATSAPP REDIRECT MODIFICATION ---
+  app.post('/api/settings/whatsapp-number', async (req: Request, res: Response) => {
     const user = getAuthenticatedUser(req);
-    if (!user || user.role !== 'admin') {
-      res.status(403).json({
-        error: 'Access Denied: Administrator privileges required.',
-      });
-      return;
-    }
-    next();
+    recordAuditLog({
+      actorId: user?.id || 'anonymous',
+      actorEmail: user?.email || '',
+      actorRole: user?.role || 'anonymous',
+      action: 'PUBLIC_WHATSAPP_ENDPOINT_BLOCKED',
+      targetType: 'security',
+      outcome: 'denied',
+      details: 'Rejected attempt to alter restaurant WhatsApp number via disabled public endpoint.',
+    });
+    await saveDatabaseAsync();
+    res.status(403).json({
+      error:
+        'Forbidden: Customer requests cannot modify the official restaurant WhatsApp dispatch number.',
+    });
+  });
+
+  // --- ADMIN PANEL & OWNER ENDPOINTS PERMANENTLY DISABLED ---
+  const disabledAdminPanelHandler = async (req: Request, res: Response) => {
+    const user = getAuthenticatedUser(req);
+    recordAuditLog({
+      actorId: user?.id || 'anonymous',
+      actorEmail: user?.email || '',
+      actorRole: user?.role || 'anonymous',
+      action: 'DISABLED_ADMIN_ENDPOINT_BLOCKED',
+      targetType: 'security',
+      outcome: 'denied',
+      details: `Blocked ${req.method} ${req.path}: admin panel is permanently removed.`,
+    });
+    await saveDatabaseAsync();
+    res.status(403).json({
+      error:
+        'Admin panel is permanently disabled. Restaurant location and configuration are locked on the server.',
+    });
   };
 
-  app.get('/api/admin/overview', requireAdmin, (_req: Request, res: Response) => {
-    const totalOrders = db.orders.length;
-    const confirmedOrders = db.orders.filter(
-      (o) => o.stage !== 'Rejected'
+  app.all('/api/auth/owner-setup', disabledAdminPanelHandler);
+  app.all('/api/auth/admin-login', disabledAdminPanelHandler);
+  app.use('/api/admin', disabledAdminPanelHandler);
+  app.use('/api/owner', disabledAdminPanelHandler);
+
+  // --- 72-HOUR AUTOMATIC RETENTION CLEANUP (VERCEL CRON) ---
+  const retentionCleanupHandler = async (req: Request, res: Response) => {
+    const configuredCronSecret = (process.env.CRON_SECRET || '').trim();
+    const bearerHeader = req.headers.authorization || '';
+    const bearerToken = bearerHeader.startsWith('Bearer ')
+      ? bearerHeader.slice(7).trim()
+      : '';
+
+    const authorizedByCron = Boolean(
+      configuredCronSecret &&
+        bearerToken &&
+        timingSafeCompareStrings(bearerToken, configuredCronSecret)
     );
-    const totalRevenue = confirmedOrders.reduce((acc, o) => acc + o.total, 0);
-    const deliveredCount = db.orders.filter((o) => o.stage === 'Delivered').length;
-    const pendingCount = db.orders.filter(
-      (o) => o.stage === 'Order Placed' || o.stage === 'Order Accepted'
-    ).length;
 
-    res.json({
-      orders: db.orders,
-      customers: db.users,
-      dishes: db.dishes,
-      settings: db.settings,
-      deliveryOrigin: db.deliveryOrigin,
-      analytics: {
-        totalOrders,
-        totalRevenue,
-        deliveredCount,
-        pendingCount,
-        averageOrderValue:
-          confirmedOrders.length > 0
-            ? Math.round(totalRevenue / confirmedOrders.length)
-            : 0,
-      },
-    });
-  });
-
-  app.put(
-    '/api/admin/delivery-origin',
-    requireAdmin,
-    async (req: Request, res: Response) => {
-      let lat = Number(req.body?.lat);
-      let lng = Number(req.body?.lng);
-      const plusCode =
-        typeof req.body?.plusCode === 'string'
-          ? req.body.plusCode.trim().slice(0, 180)
-          : '';
-      const resolvePlusCode = Boolean(req.body?.resolvePlusCode);
-      let addressLabel =
-        typeof req.body?.addressLabel === 'string'
-          ? req.body.addressLabel.trim().slice(0, 240)
-          : '';
-
-      if (plusCode && (resolvePlusCode || !isValidLatLng(lat, lng))) {
-        const geocoded = await geocodeAddressServer(plusCode);
-        if (!geocoded) {
-          res.status(400).json({
-            error:
-              'Could not verify that Plus Code or address via Google Maps Geocoding. Please check the Plus Code or coordinates.',
-          });
-          return;
-        }
-        lat = geocoded.lat;
-        lng = geocoded.lng;
-        if (!addressLabel) {
-          addressLabel = `Fusion Restaurant — ${plusCode}`;
-        }
-      }
-
-      if (!isValidLatLng(lat, lng)) {
-        res.status(400).json({
-          error:
-            'Please provide valid restaurant coordinates (latitude & longitude) or a valid Plus Code.',
-        });
-        return;
-      }
-
-      db.deliveryOrigin = {
-        plusCode: plusCode || db.deliveryOrigin.plusCode || FIXED_ORIGIN_PLUS_CODE,
-        lat,
-        lng,
-        addressLabel:
-          addressLabel || `Restaurant Location (${lat.toFixed(5)}, ${lng.toFixed(5)})`,
-        updatedAt: new Date().toISOString(),
-        isConfigured: true,
-      };
-      saveDatabase();
-      res.json({ deliveryOrigin: db.deliveryOrigin });
-    }
-  );
-
-  app.patch(
-    '/api/admin/orders/:id/status',
-    requireAdmin,
-    (req: Request, res: Response) => {
-      const order = db.orders.find((o) => o.id === req.params.id);
-      if (!order) {
-        res.status(404).json({ error: 'Order not found' });
-        return;
-      }
-
-      const { stage, note, paymentStatus, paymentVerificationStatus } =
-        req.body as {
-          stage?: OrderStage;
-          note?: string;
-          paymentStatus?: 'Pending Collection' | 'Paid Verified';
-          paymentVerificationStatus?: PaymentVerificationStatus;
-        };
-
-      const ALLOWED_PAYMENT_VERIFICATION: PaymentVerificationStatus[] = [
-        'Awaiting Payment Screenshot',
-        'Payment Under Verification',
-        'Payment Verified',
-        'Payment Rejected',
-      ];
-
-      const nowIso = new Date().toISOString();
-      if (stage) {
-        order.stage = stage;
-        if (stage === 'Rejected') {
-          order.confirmationStatus = 'Cancelled';
-        } else if (stage !== 'Order Placed') {
-          order.confirmationStatus = 'Confirmed by Restaurant';
-        }
-        order.statusHistory.push({
-          stage,
-          timestamp: nowIso,
-          note:
-            note ||
-            `Order status updated to ${stage} by Fusion Kitchen Admin.`,
-        });
-      }
-
-      if (
-        paymentVerificationStatus &&
-        ALLOWED_PAYMENT_VERIFICATION.includes(paymentVerificationStatus)
-      ) {
-        order.paymentVerificationStatus = paymentVerificationStatus;
-        order.paymentStatus =
-          paymentVerificationStatus === 'Payment Verified'
-            ? 'Paid Verified'
-            : 'Pending Collection';
-        if (paymentVerificationStatus === 'Payment Verified') {
-          order.confirmationStatus = 'Confirmed by Restaurant';
-        } else if (paymentVerificationStatus === 'Payment Rejected') {
-          order.confirmationStatus = 'Cancelled';
-        }
-        order.statusHistory.push({
-          stage: order.stage,
-          timestamp: nowIso,
-          note: `Admin updated payment verification status to: ${paymentVerificationStatus}.`,
-        });
-      } else if (paymentStatus) {
-        order.paymentStatus = paymentStatus;
-      }
-
-      order.updatedAt = nowIso;
-      saveDatabase();
-      res.json({ order });
-    }
-  );
-
-  app.post('/api/admin/dishes', requireAdmin, (req: Request, res: Response) => {
-    const {
-      name,
-      description,
-      price,
-      categoryId = 'indian-veg',
-      restaurantId = 'fusion-kitchen',
-      image,
-      isVeg = true,
-      prepTimeMinutes = '25-30 min',
-      featured = false,
-      allowSpiceLevel = true,
-      allowExtraCheese = false,
-    } = req.body;
-
-    if (!name || !price) {
-      res.status(400).json({ error: 'Dish name and price are required.' });
-      return;
-    }
-
-    const restaurant =
-      db.restaurants.find((r) => r.id === restaurantId) || db.restaurants[0];
-
-    const newDish: Dish = {
-      id: `dish_${crypto.randomUUID().slice(0, 8)}`,
-      name: String(name).trim(),
-      description: String(description || 'Freshly prepared authentic Indian delicacy.').trim(),
-      price: Math.max(1, Number(price)),
-      categoryId,
-      restaurantId: restaurant.id,
-      restaurantName: restaurant.name,
-      image:
-        image && String(image).trim()
-          ? String(image).trim()
-          : INITIAL_DISHES[0].image,
-      isVeg: Boolean(isVeg),
-      rating: 4.7,
-      reviewCount: 1,
-      prepTimeMinutes,
-      featured: Boolean(featured),
-      available: true,
-      isSampleInventory: false,
-      customizationConfig: {
-        allowSpiceLevel: Boolean(allowSpiceLevel),
-        allowExtraCheese: Boolean(allowExtraCheese),
-        extraCheesePrice: 40,
-        availableAddons: [
-          { id: 'amul-butter', name: 'Extra White Makhan', price: 30, isVeg: true },
-        ],
-      },
-    };
-
-    db.dishes.unshift(newDish);
-    saveDatabase();
-    res.status(201).json({ dish: newDish, dishes: db.dishes });
-  });
-
-  app.put('/api/admin/dishes/:id', requireAdmin, (req: Request, res: Response) => {
-    const dish = db.dishes.find((d) => d.id === req.params.id);
-    if (!dish) {
-      res.status(404).json({ error: 'Dish not found' });
-      return;
-    }
-
-    const { name, description, price, available, featured, image, isVeg, categoryId, prepTimeMinutes } =
-      req.body;
-    if (typeof name === 'string' && name.trim()) dish.name = name.trim();
-    if (typeof description === 'string') dish.description = description.trim();
-    if (price !== undefined) dish.price = Math.max(1, Number(price));
-    if (typeof available === 'boolean') dish.available = available;
-    if (typeof featured === 'boolean') dish.featured = featured;
-    if (typeof image === 'string' && image.trim()) dish.image = image.trim();
-    if (typeof isVeg === 'boolean') dish.isVeg = isVeg;
-    if (categoryId) dish.categoryId = categoryId;
-    if (typeof prepTimeMinutes === 'string' && prepTimeMinutes.trim()) {
-      dish.prepTimeMinutes = prepTimeMinutes.trim();
-    }
-
-    saveDatabase();
-    res.json({ dish, dishes: db.dishes });
-  });
-
-  app.post('/api/settings/whatsapp-number', (req: Request, res: Response) => {
-    const { whatsappNumber } = req.body as { whatsappNumber?: string };
-    const normalized = normalizeWhatsAppNumber(String(whatsappNumber || ''));
-    if (!normalized) {
-      res.status(400).json({
-        error:
-          'कृपया सही 10 अंकों का WhatsApp नंबर लिखें / Please enter a valid 10-digit WhatsApp number.',
+    if (!authorizedByCron) {
+      recordAuditLog({
+        actorId: 'anonymous',
+        actorEmail: '',
+        actorRole: 'anonymous',
+        action: 'RETENTION_CLEANUP_UNAUTHORIZED',
+        targetType: 'retention',
+        outcome: 'denied',
+        details: 'Rejected unauthorized request to trigger retention cleanup.',
       });
+      await saveDatabaseAsync();
+      res.status(401).json({ error: 'Unauthorized: Valid CRON_SECRET required.' });
       return;
     }
 
-    db.settings.whatsappNumber = normalized;
-    saveDatabase();
-    res.json({
-      whatsappNumber: db.settings.whatsappNumber,
-      settings: db.settings,
+    const report = pruneExpiredDataFromDb(Date.now(), false);
+    recordAuditLog({
+      actorId: 'vercel_cron',
+      actorEmail: 'cron@vercel.internal',
+      actorRole: 'cron',
+      action: 'RETENTION_CLEANUP_EXECUTED',
+      targetType: 'retention',
+      outcome: 'success',
+      details: `72h cleanup: deleted ${report.deletedOrdersCount} orders, archived ${report.archivedAccountingCount} accounting summaries, preserved ${report.preservedActiveOrdersCount} active orders, deleted ${report.deletedAddressesCount} addresses & ${report.deletedCustomersCount} inactive customer records.`,
     });
-  });
+    await saveDatabaseAsync();
 
-  app.put('/api/admin/settings', requireAdmin, (req: Request, res: Response) => {
-    const {
-      whatsappNumber,
-      defaultDeliveryFee,
-      freeDeliveryThreshold,
-      taxRatePercent,
-      codEnabled,
-      upiEnabled,
-      upiId,
-      isAcceptingOrders,
-      deliveryDistanceConfig,
-    } = req.body;
+    res.json({
+      ok: true,
+      report,
+      accountingSummariesCount: db.accountingSummaries.length,
+    });
+  };
 
-    if (typeof whatsappNumber === 'string') {
-      const normalized = normalizeWhatsAppNumber(whatsappNumber);
-      db.settings.whatsappNumber = normalized || whatsappNumber.trim();
-    }
-    if (defaultDeliveryFee !== undefined) {
-      db.settings.defaultDeliveryFee = Math.max(0, Number(defaultDeliveryFee));
-    }
-    if (freeDeliveryThreshold !== undefined) {
-      db.settings.freeDeliveryThreshold = Math.max(0, Number(freeDeliveryThreshold));
-    }
-    if (taxRatePercent !== undefined) {
-      db.settings.taxRatePercent = Math.max(0, Number(taxRatePercent));
-    }
-    if (typeof codEnabled === 'boolean') db.settings.codEnabled = codEnabled;
-    if (typeof upiEnabled === 'boolean') db.settings.upiEnabled = upiEnabled;
-    if (typeof upiId === 'string') db.settings.upiId = upiId.trim();
-    if (typeof isAcceptingOrders === 'boolean') {
-      db.settings.isAcceptingOrders = isAcceptingOrders;
-    }
-    if (deliveryDistanceConfig && typeof deliveryDistanceConfig === 'object') {
-      db.settings.deliveryDistanceConfig = normalizeDeliveryDistanceConfig(
-        deliveryDistanceConfig
-      );
-    }
-
-    saveDatabase();
-    res.json({ settings: db.settings });
-  });
+  app.get('/api/cron/cleanup', retentionCleanupHandler);
+  app.post('/api/cron/cleanup', retentionCleanupHandler);
 
   return app;
 }

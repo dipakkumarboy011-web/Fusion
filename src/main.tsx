@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { FirebaseErrorBoundary } from './components/FirebaseErrorBoundary.tsx';
 import './index.css';
 
 // Google Maps Platform Demo Key Quota Defense (Tier 1 Global Listener)
@@ -18,4 +19,8 @@ console.error = (...args: unknown[]) => {
   }
 };
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(
+  <FirebaseErrorBoundary>
+    <App />
+  </FirebaseErrorBoundary>
+);

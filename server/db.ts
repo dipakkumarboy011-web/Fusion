@@ -3,13 +3,17 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import type {
+  AccountingOrderSummary,
   AdminDeliveryOrigin,
+  AuditLogEntry,
   CustomerUser,
   Dish,
   FusionSettings,
   OrderRecord,
   Restaurant,
+  RetentionCleanupReport,
   SavedAddress,
+  UserRole,
 } from '../src/types/fusion.ts';
 import {
   INITIAL_DISHES,
@@ -17,14 +21,19 @@ import {
   INITIAL_SETTINGS,
   MENU_VERSION,
 } from '../src/data/initialData.ts';
-import { isOrderWithin24Hours, normalizeWhatsAppNumber } from '../src/utils/ordering.ts';
+import { normalizeWhatsAppNumber } from '../src/utils/ordering.ts';
 import {
   DEFAULT_DELIVERY_DISTANCE_CONFIG,
   normalizeDeliveryDistanceConfig,
 } from '../src/utils/deliveryRules.ts';
+import {
+  getSigningSecret,
+  normalizeEmail,
+  timingSafeCompareStrings,
+} from './security.ts';
 
 export const SESSION_DURATION_MS = 75 * 24 * 60 * 60 * 1000; // 75 days
-export const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'biswasmurari63@gmail.com').toLowerCase();
+export const DATA_RETENTION_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours (3 days)
 
 export interface SessionRecord {
   token: string;
@@ -33,13 +42,31 @@ export interface SessionRecord {
   expiresAt: number;
 }
 
+export interface OwnerAuthRecord {
+  email: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
+export interface StaffCredentialRecord {
+  passwordHash: string;
+  tokenEpoch: number;
+  updatedAt: string;
+}
+
 export interface DatabaseSchema {
   menuVersion?: string;
   users: CustomerUser[];
   sessions: SessionRecord[];
   revokedTokens?: string[];
+  userTokenEpochs?: Record<string, number>;
+  ownerAuth?: OwnerAuthRecord;
+  staffCredentials: Record<string, StaffCredentialRecord>;
   addresses: SavedAddress[];
   orders: OrderRecord[];
+  accountingSummaries: AccountingOrderSummary[];
+  auditLogs: AuditLogEntry[];
+  lastRetentionRun?: RetentionCleanupReport;
   dishes: Dish[];
   restaurants: Restaurant[];
   settings: FusionSettings;
@@ -54,6 +81,7 @@ export const DEFAULT_DELIVERY_ORIGIN: AdminDeliveryOrigin = {
   lng: 84.3311406,
   addressLabel: 'Fusion Restaurant — H85J+MF6, Kuchaikote, Bihar 841501, India',
   updatedAt: new Date().toISOString(),
+  updatedBy: 'system',
   isConfigured: true,
 };
 
@@ -66,19 +94,6 @@ const RUNTIME_DATA_DIR = IS_VERCEL
 const RUNTIME_DB_PATH = path.join(RUNTIME_DATA_DIR, 'fusion-db.json');
 
 const KV_STORAGE_KEY = 'fusion:db:v1';
-
-// Signing secret for stateless cross-invocation serverless sessions
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
-function getSessionSigningSecret(): string {
-  const configured = (process.env.SESSION_SECRET || '').trim();
-  if (
-    configured &&
-    configured !== 'fusion_super_secret_session_key_change_in_prod'
-  ) {
-    return configured;
-  }
-  return configured || EPHEMERAL_SESSION_SECRET;
-}
 
 function getKvConfig(): { url: string; token: string } | null {
   const url = (
@@ -99,14 +114,22 @@ function getKvConfig(): { url: string; token: string } | null {
   return null;
 }
 
+export function getKvConfigPublicCheck(): boolean {
+  return Boolean(getKvConfig());
+}
+
 function createInitialDb(): DatabaseSchema {
   return {
     menuVersion: MENU_VERSION,
     users: [],
     sessions: [],
     revokedTokens: [],
+    userTokenEpochs: {},
+    staffCredentials: {},
     addresses: [],
     orders: [],
+    accountingSummaries: [],
+    auditLogs: [],
     dishes: INITIAL_DISHES,
     restaurants: INITIAL_RESTAURANTS,
     settings: {
@@ -120,6 +143,31 @@ function createInitialDb(): DatabaseSchema {
           : INITIAL_SETTINGS.whatsappNumber,
     },
     deliveryOrigin: { ...DEFAULT_DELIVERY_ORIGIN },
+  };
+}
+
+function parseTimestampMs(iso?: string): number | null {
+  if (!iso) return null;
+  const parsed = new Date(iso).getTime();
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function isRecordOlderThanRetention(iso: string | undefined, nowMs: number): boolean {
+  const ms = parseTimestampMs(iso);
+  if (ms === null) return false;
+  return nowMs - ms >= DATA_RETENTION_TTL_MS;
+}
+
+function normalizeUserRecord(user: CustomerUser): CustomerUser {
+  const email = normalizeEmail(user.email);
+  return {
+    ...user,
+    email,
+    role: 'customer',
+    permissions: undefined,
+    favouriteDishIds: Array.isArray(user.favouriteDishIds) ? user.favouriteDishIds : [],
+    lastActiveAt: user.lastActiveAt || user.createdAt || new Date().toISOString(),
+    disabled: Boolean(user.disabled),
   };
 }
 
@@ -177,11 +225,20 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
 
   const loadedDb: DatabaseSchema = {
     menuVersion: MENU_VERSION,
-    users: parsed.users || [],
+    users: (parsed.users || []).map((u) => normalizeUserRecord(u)),
     sessions: (parsed.sessions || []).filter((s) => s.expiresAt > Date.now()),
     revokedTokens: (parsed.revokedTokens || []).slice(-200),
-    addresses: cleanedAddresses,
-    orders: (parsed.orders || []).filter((o) => isOrderWithin24Hours(o)),
+    userTokenEpochs: parsed.userTokenEpochs || {},
+    staffCredentials: {},
+    addresses: cleanedAddresses.map((addr) => ({
+      ...addr,
+      createdAt: addr.createdAt || addr.updatedAt || new Date().toISOString(),
+      updatedAt: addr.updatedAt || addr.createdAt || new Date().toISOString(),
+    })),
+    orders: parsed.orders || [],
+    accountingSummaries: (parsed.accountingSummaries || []).slice(-5000),
+    auditLogs: (parsed.auditLogs || []).slice(0, 500),
+    lastRetentionRun: parsed.lastRetentionRun,
     dishes: syncedDishes,
     restaurants: needsMenuUpgrade
       ? INITIAL_RESTAURANTS
@@ -205,31 +262,12 @@ function hydrateAndUpgradeDb(parsed: Partial<DatabaseSchema>): {
             INITIAL_SETTINGS.whatsappNumber
         ) || INITIAL_SETTINGS.whatsappNumber,
     },
-    deliveryOrigin:
-      parsed.deliveryOrigin &&
-      parsed.deliveryOrigin.isConfigured === true &&
-      Number.isFinite(parsed.deliveryOrigin.lat) &&
-      Number.isFinite(parsed.deliveryOrigin.lng) &&
-      !(
-        Math.abs(parsed.deliveryOrigin.lat - 24.5854) < 0.001 &&
-        Math.abs(parsed.deliveryOrigin.lng - 73.7125) < 0.001
-      )
-        ? {
-            ...parsed.deliveryOrigin,
-            plusCode: parsed.deliveryOrigin.plusCode || FIXED_ORIGIN_PLUS_CODE,
-          }
-        : { ...DEFAULT_DELIVERY_ORIGIN },
+    deliveryOrigin: { ...DEFAULT_DELIVERY_ORIGIN },
   };
-
-  const needsOriginUpgrade =
-    !parsed.deliveryOrigin ||
-    parsed.deliveryOrigin.isConfigured !== true ||
-    (Math.abs(parsed.deliveryOrigin.lat - 24.5854) < 0.001 &&
-      Math.abs(parsed.deliveryOrigin.lng - 73.7125) < 0.001);
 
   return {
     db: loadedDb,
-    changed: needsMenuUpgrade || needsOriginUpgrade || needsAddressCleanup,
+    changed: needsMenuUpgrade || needsAddressCleanup,
   };
 }
 
@@ -240,7 +278,6 @@ function writeLocalDbFile(data: DatabaseSchema): void {
     }
     fs.writeFileSync(RUNTIME_DB_PATH, JSON.stringify(data, null, 2), 'utf-8');
   } catch (err) {
-    // Never crash on read-only serverless filesystems
     console.warn('Local DB write skipped:', err instanceof Error ? err.message : err);
   }
 }
@@ -329,35 +366,223 @@ export function saveDatabase(): void {
   }
 }
 
-export function pruneExpiredOrdersFromDb(): void {
-  const beforeCount = db.orders.length;
-  db.orders = db.orders.filter((o) => isOrderWithin24Hours(o));
-  if (db.orders.length !== beforeCount) {
+export async function saveDatabaseAsync(): Promise<void> {
+  writeLocalDbFile(db);
+  if (getKvConfig()) {
+    await persistDatabaseToRemote();
+  }
+}
+
+export function recordAuditLog(
+  entry: Omit<AuditLogEntry, 'id' | 'timestamp'>
+): AuditLogEntry {
+  const created: AuditLogEntry = {
+    id: `aud_${crypto.randomUUID().slice(0, 10)}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  if (!Array.isArray(db.auditLogs)) {
+    db.auditLogs = [];
+  }
+  db.auditLogs.unshift(created);
+  if (db.auditLogs.length > 500) {
+    db.auditLogs = db.auditLogs.slice(0, 500);
+  }
+  return created;
+}
+
+/**
+ * 72-Hour (3-Day) Automatic Data Retention Enforcement:
+ * - Preserves ALL active orders (stage !== 'Delivered' && stage !== 'Rejected')
+ * - Archives anonymized non-PII accounting totals for completed/rejected orders >72h old
+ * - Permanently deletes expired completed/rejected orders, expired unreferenced saved addresses,
+ *   and expired inactive customer accounts (>72h) from DB storage.
+ */
+export function pruneExpiredDataFromDb(
+  nowMs: number = Date.now(),
+  persist: boolean = true
+): RetentionCleanupReport {
+  if (!Array.isArray(db.accountingSummaries)) {
+    db.accountingSummaries = [];
+  }
+  const existingSummaryIds = new Set(
+    db.accountingSummaries.map((s) => s.orderId)
+  );
+  const archivedIso = new Date(nowMs).toISOString();
+
+  let deletedOrdersCount = 0;
+  let archivedAccountingCount = 0;
+  let preservedActiveOrdersCount = 0;
+
+  const survivingOrders: OrderRecord[] = [];
+  for (const order of db.orders) {
+    const isTerminal = order.stage === 'Delivered' || order.stage === 'Rejected';
+    if (!isTerminal) {
+      preservedActiveOrdersCount += 1;
+      survivingOrders.push(order);
+      continue;
+    }
+
+    const refTimestamp = order.updatedAt || order.createdAt;
+    if (isRecordOlderThanRetention(refTimestamp, nowMs)) {
+      deletedOrdersCount += 1;
+      if (!existingSummaryIds.has(order.id)) {
+        db.accountingSummaries.push({
+          orderId: order.id,
+          createdAt: order.createdAt,
+          archivedAt: archivedIso,
+          subtotal: order.subtotal,
+          deliveryFee: order.deliveryFee,
+          tax: order.tax,
+          discount: order.discount,
+          total: order.total,
+          paymentMethod: order.paymentMethod,
+          paymentStatus: order.paymentStatus,
+          paymentVerificationStatus: order.paymentVerificationStatus,
+          stage: order.stage,
+        });
+        existingSummaryIds.add(order.id);
+        archivedAccountingCount += 1;
+      }
+    } else {
+      survivingOrders.push(order);
+    }
+  }
+
+  if (db.accountingSummaries.length > 5000) {
+    db.accountingSummaries = db.accountingSummaries.slice(-5000);
+  }
+  db.orders = survivingOrders;
+
+  const activeReferencedAddressIds = new Set<string>();
+  const usersWithSurvivingOrders = new Set<string>();
+  for (const order of survivingOrders) {
+    if (order.address?.id) {
+      activeReferencedAddressIds.add(order.address.id);
+    }
+    if (order.userId) {
+      usersWithSurvivingOrders.add(order.userId);
+    }
+    if (order.customerEmail) {
+      usersWithSurvivingOrders.add(normalizeEmail(order.customerEmail));
+    }
+  }
+
+  const beforeAddresses = db.addresses.length;
+  db.addresses = db.addresses.filter((addr) => {
+    if (activeReferencedAddressIds.has(addr.id)) {
+      return true;
+    }
+    const ts = addr.updatedAt || addr.createdAt;
+    return !isRecordOlderThanRetention(ts, nowMs);
+  });
+  const deletedAddressesCount = beforeAddresses - db.addresses.length;
+
+  const usersWithAddresses = new Set<string>();
+  for (const addr of db.addresses) {
+    if (addr.userId) {
+      usersWithAddresses.add(addr.userId);
+    }
+  }
+
+  const deletedUserIds = new Set<string>();
+  const survivingUsers: CustomerUser[] = [];
+  for (const user of db.users) {
+    if (user.role !== 'customer') {
+      survivingUsers.push(user);
+      continue;
+    }
+    const hasOrders =
+      usersWithSurvivingOrders.has(user.id) ||
+      (Boolean(user.email) &&
+        usersWithSurvivingOrders.has(normalizeEmail(user.email)));
+    const hasAddresses = usersWithAddresses.has(user.id);
+    const inactiveRef = user.lastActiveAt || user.createdAt;
+    if (!hasOrders && !hasAddresses && isRecordOlderThanRetention(inactiveRef, nowMs)) {
+      deletedUserIds.add(user.id);
+    } else {
+      survivingUsers.push(user);
+    }
+  }
+  db.users = survivingUsers;
+  const deletedCustomersCount = deletedUserIds.size;
+
+  const beforeSessions = db.sessions.length;
+  db.sessions = db.sessions.filter(
+    (s) => s.expiresAt > nowMs && !deletedUserIds.has(s.userId)
+  );
+  const prunedSessionsCount = beforeSessions - db.sessions.length;
+
+  const report: RetentionCleanupReport = {
+    ranAt: archivedIso,
+    retentionHours: 72,
+    deletedOrdersCount,
+    archivedAccountingCount,
+    preservedActiveOrdersCount,
+    deletedAddressesCount,
+    deletedCustomersCount,
+    prunedSessionsCount,
+  };
+  db.lastRetentionRun = report;
+
+  if (
+    persist &&
+    (deletedOrdersCount > 0 ||
+      deletedAddressesCount > 0 ||
+      deletedCustomersCount > 0 ||
+      prunedSessionsCount > 0)
+  ) {
     saveDatabase();
   }
+
+  return report;
+}
+
+export function pruneExpiredOrdersFromDb(): void {
+  pruneExpiredDataFromDb(Date.now(), true);
 }
 
 interface SignedSessionPayload {
   uid: string;
   email: string;
   name: string;
-  role: 'customer' | 'admin';
+  role: UserRole;
+  epoch: number;
   exp: number;
   jti: string;
 }
 
+export function getUserTokenEpoch(userId: string): number {
+  const fromEpochs = db.userTokenEpochs?.[userId];
+  const fromStaff = db.staffCredentials?.[userId]?.tokenEpoch;
+  return Math.max(1, fromEpochs || 1, fromStaff || 1);
+}
+
+export function bumpUserTokenEpoch(userId: string): number {
+  if (!db.userTokenEpochs) db.userTokenEpochs = {};
+  const next = getUserTokenEpoch(userId) + 1;
+  db.userTokenEpochs[userId] = next;
+  if (db.staffCredentials?.[userId]) {
+    db.staffCredentials[userId].tokenEpoch = next;
+  }
+  db.sessions = db.sessions.filter((s) => s.userId !== userId);
+  return next;
+}
+
 export function createSignedSessionToken(user: CustomerUser): string {
+  const normalized = normalizeEmail(user.email);
   const payload: SignedSessionPayload = {
     uid: user.id,
-    email: user.email.toLowerCase(),
+    email: normalized,
     name: user.name,
-    role: user.email.toLowerCase() === ADMIN_EMAIL ? 'admin' : 'customer',
+    role: 'customer',
+    epoch: getUserTokenEpoch(user.id),
     exp: Date.now() + SESSION_DURATION_MS,
     jti: crypto.randomBytes(12).toString('hex'),
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
   const signature = crypto
-    .createHmac('sha256', getSessionSigningSecret())
+    .createHmac('sha256', getSigningSecret())
     .update(encodedPayload)
     .digest('base64url');
   return `fsn1.${encodedPayload}.${signature}`;
@@ -371,13 +596,11 @@ export function verifySignedSessionToken(token: string): SignedSessionPayload | 
   if (!encodedPayload || !providedSig) return null;
 
   const expectedSig = crypto
-    .createHmac('sha256', getSessionSigningSecret())
+    .createHmac('sha256', getSigningSecret())
     .update(encodedPayload)
     .digest('base64url');
 
-  const sigA = Buffer.from(providedSig);
-  const sigB = Buffer.from(expectedSig);
-  if (sigA.length !== sigB.length || !crypto.timingSafeEqual(sigA, sigB)) {
+  if (!timingSafeCompareStrings(providedSig, expectedSig)) {
     return null;
   }
 
@@ -417,34 +640,44 @@ export function revokeSessionToken(token: string): void {
 export function resolveUserFromSessionToken(token: string): CustomerUser | null {
   if (!token) return null;
 
-  // 1. Check signed serverless token first (survives Vercel cold starts)
   const verified = verifySignedSessionToken(token);
   if (verified) {
-    let existing = db.users.find(
-      (u) => u.id === verified.uid || u.email.toLowerCase() === verified.email
+    const verifiedEmail = normalizeEmail(verified.email);
+
+    const existing = db.users.find(
+      (u) => u.id === verified.uid || normalizeEmail(u.email) === verifiedEmail
     );
-    const expectedRole: 'customer' | 'admin' =
-      verified.email === ADMIN_EMAIL ? 'admin' : 'customer';
-    if (!existing) {
-      existing = {
-        id: verified.uid,
-        name: verified.name || verified.email.split('@')[0],
-        email: verified.email,
-        phone: '',
-        avatar: '',
-        role: expectedRole,
-        authProvider: 'google_workspace_session',
-        favouriteDishIds: [],
-        createdAt: new Date().toISOString(),
-      };
-      db.users.push(existing);
-    } else {
-      existing.role = expectedRole;
+
+    if (existing) {
+      if (existing.disabled) return null;
+      const currentEpoch = getUserTokenEpoch(existing.id);
+      if ((verified.epoch || 1) < currentEpoch) {
+        return null;
+      }
+
+      existing.role = 'customer';
+      existing.permissions = undefined;
+      return existing;
     }
-    return existing;
+
+    const hydratedUser: CustomerUser = {
+      id: verified.uid,
+      name: verified.name || verifiedEmail.split('@')[0],
+      email: verifiedEmail,
+      phone: '',
+      avatar: '',
+      role: 'customer',
+      permissions: undefined,
+      authProvider: 'google_workspace_session',
+      favouriteDishIds: [],
+      createdAt: new Date().toISOString(),
+      lastActiveAt: new Date().toISOString(),
+    };
+    db.users.push(hydratedUser);
+    return hydratedUser;
   }
 
-  // 2. Fallback to persisted session records
+  // Fallback to persisted session records
   const now = Date.now();
   const sessionIndex = db.sessions.findIndex((s) => s.token === token);
   if (sessionIndex === -1) return null;
@@ -457,7 +690,8 @@ export function resolveUserFromSessionToken(token: string): CustomerUser | null 
   }
 
   const user = db.users.find((u) => u.id === session.userId);
-  return user || null;
+  if (!user || user.disabled) return null;
+  return user;
 }
 
 export function isServerlessRuntime(): boolean {

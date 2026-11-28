@@ -1,0 +1,134 @@
+{
+  "entities": {
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Private customer profile details and favourite dishes stored strictly per authenticated Firebase user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "phone": { "type": "string" },
+        "avatar": { "type": "string" },
+        "favouriteDishIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "email", "favouriteDishIds", "createdAt", "updatedAt"]
+    },
+    "SavedAddress": {
+      "title": "SavedAddress",
+      "description": "Customer private delivery address stored inside their personal subcollection.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "label": { "type": "string", "enum": ["Home", "Work", "Other"] },
+        "recipientName": { "type": "string" },
+        "phone": { "type": "string" },
+        "houseDetails": { "type": "string" },
+        "streetLocality": { "type": "string" },
+        "landmark": { "type": "string" },
+        "city": { "type": "string" },
+        "pinCode": { "type": "string" },
+        "formattedAddress": { "type": "string" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "isDefault": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "label",
+        "recipientName",
+        "formattedAddress",
+        "lat",
+        "lng",
+        "isDefault",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Private customer order record synced to Firestore with 72h auto-expiry metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "hiddenFromHistory": { "type": "boolean" },
+        "customerName": { "type": "string" },
+        "customerEmail": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "items": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "address": { "type": "object" },
+        "specialInstructions": { "type": "string" },
+        "subtotal": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "tax": { "type": "number" },
+        "discount": { "type": "number" },
+        "total": { "type": "number" },
+        "paymentMethod": { "type": "string" },
+        "paymentStatus": { "type": "string" },
+        "paymentVerificationStatus": { "type": "string" },
+        "confirmationStatus": { "type": "string" },
+        "stage": { "type": "string" },
+        "estimatedDeliveryMinutes": { "type": "number" },
+        "deliveryDistanceKm": { "type": "number" },
+        "whatsappMessage": { "type": "string" },
+        "whatsappUrl": { "type": "string" },
+        "orderCreatedAtIso": { "type": "string", "format": "date-time" },
+        "orderUpdatedAtIso": { "type": "string", "format": "date-time" },
+        "expiresAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "hiddenFromHistory",
+        "customerName",
+        "items",
+        "address",
+        "subtotal",
+        "deliveryFee",
+        "tax",
+        "discount",
+        "total",
+        "paymentMethod",
+        "paymentStatus",
+        "confirmationStatus",
+        "stage",
+        "estimatedDeliveryMinutes",
+        "whatsappUrl",
+        "orderCreatedAtIso",
+        "orderUpdatedAtIso",
+        "expiresAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/info": {
+      "schema": "UserPrivateInfo",
+      "description": "Private customer profile, phone, email, and favourite dishes owned solely by userId."
+    },
+    "/users/{userId}/addresses/{addressId}": {
+      "schema": "SavedAddress",
+      "description": "Customer's saved delivery addresses scoped exclusively to userId."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": "OrderRecord",
+      "description": "Customer's private orders synced from the backend with 72h cleanup."
+    }
+  }
+}

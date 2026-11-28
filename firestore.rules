@@ -1,0 +1,293 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 254 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidOptionalUrl(url) {
+      return url is string &&
+        url.size() <= 1000 &&
+        (url == '' || url.matches('^https://.*'));
+    }
+
+    function isValidCoords(lat, lng) {
+      return lat is number &&
+        lng is number &&
+        lat >= -90 &&
+        lat <= 90 &&
+        lng >= -180 &&
+        lng <= 180;
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasOnly([
+          'uid',
+          'name',
+          'email',
+          'phone',
+          'avatar',
+          'favouriteDishIds',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string &&
+        data.uid == userId &&
+        data.uid == request.auth.uid &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 100 &&
+        isValidEmail(data.email) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+        (!('avatar' in data) || isValidOptionalUrl(data.avatar)) &&
+        data.favouriteDishIds is list &&
+        data.favouriteDishIds.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedAddress(data, userId, addressId) {
+      return data.keys().hasOnly([
+          'id',
+          'userId',
+          'label',
+          'recipientName',
+          'phone',
+          'houseDetails',
+          'streetLocality',
+          'landmark',
+          'city',
+          'pinCode',
+          'formattedAddress',
+          'lat',
+          'lng',
+          'isDefault',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(addressId) &&
+        data.id is string &&
+        data.id == addressId &&
+        data.userId is string &&
+        data.userId == userId &&
+        data.userId == request.auth.uid &&
+        data.label in ['Home', 'Work', 'Other'] &&
+        data.recipientName is string &&
+        data.recipientName.size() >= 1 &&
+        data.recipientName.size() <= 100 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+        (!('houseDetails' in data) || (data.houseDetails is string && data.houseDetails.size() <= 200)) &&
+        (!('streetLocality' in data) || (data.streetLocality is string && data.streetLocality.size() <= 300)) &&
+        (!('landmark' in data) || (data.landmark is string && data.landmark.size() <= 200)) &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 100)) &&
+        (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() <= 20)) &&
+        data.formattedAddress is string &&
+        data.formattedAddress.size() >= 3 &&
+        data.formattedAddress.size() <= 500 &&
+        isValidCoords(data.lat, data.lng) &&
+        data.isDefault is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrderRecord(data, userId, orderId) {
+      return data.keys().hasOnly([
+          'id',
+          'userId',
+          'hiddenFromHistory',
+          'customerName',
+          'customerEmail',
+          'customerPhone',
+          'items',
+          'address',
+          'specialInstructions',
+          'subtotal',
+          'deliveryFee',
+          'tax',
+          'discount',
+          'total',
+          'paymentMethod',
+          'paymentStatus',
+          'paymentVerificationStatus',
+          'confirmationStatus',
+          'stage',
+          'estimatedDeliveryMinutes',
+          'deliveryDistanceKm',
+          'whatsappMessage',
+          'whatsappUrl',
+          'orderCreatedAtIso',
+          'orderUpdatedAtIso',
+          'expiresAtMs',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(orderId) &&
+        data.id is string &&
+        data.id == orderId &&
+        data.userId is string &&
+        data.userId == userId &&
+        data.userId == request.auth.uid &&
+        data.hiddenFromHistory is bool &&
+        data.customerName is string &&
+        data.customerName.size() >= 1 &&
+        data.customerName.size() <= 100 &&
+        (!('customerEmail' in data) || (data.customerEmail is string && data.customerEmail.size() <= 254)) &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 40)) &&
+        data.items is list &&
+        data.items.size() >= 1 &&
+        data.items.size() <= 50 &&
+        data.address is map &&
+        (!('specialInstructions' in data) || (data.specialInstructions is string && data.specialInstructions.size() <= 400)) &&
+        data.subtotal is number &&
+        data.subtotal > 0 &&
+        data.deliveryFee is number &&
+        data.deliveryFee >= 0 &&
+        data.tax is number &&
+        data.tax >= 0 &&
+        data.discount is number &&
+        data.discount >= 0 &&
+        data.total is number &&
+        data.total > 0 &&
+        data.paymentMethod in ['Cash on Delivery', 'Online Payment (UPI)', 'UPI Instant Pay'] &&
+        data.paymentStatus == 'Pending Collection' &&
+        (!('paymentVerificationStatus' in data) || data.paymentVerificationStatus in ['Awaiting Payment Screenshot', 'Payment Under Verification']) &&
+        data.confirmationStatus in ['Pending WhatsApp Confirmation', 'Confirmed by Restaurant'] &&
+        data.stage == 'Order Placed' &&
+        data.estimatedDeliveryMinutes is number &&
+        data.estimatedDeliveryMinutes >= 5 &&
+        data.estimatedDeliveryMinutes <= 240 &&
+        (!('deliveryDistanceKm' in data) || (data.deliveryDistanceKm is number && data.deliveryDistanceKm >= 0 && data.deliveryDistanceKm <= 100)) &&
+        (!('whatsappMessage' in data) || (data.whatsappMessage is string && data.whatsappMessage.size() <= 3000)) &&
+        data.whatsappUrl is string &&
+        data.whatsappUrl.size() <= 3500 &&
+        data.whatsappUrl.matches('^https://wa\\.me/.*') &&
+        data.orderCreatedAtIso is string &&
+        data.orderCreatedAtIso.size() <= 64 &&
+        data.orderUpdatedAtIso is string &&
+        data.orderUpdatedAtIso.size() <= 64 &&
+        data.expiresAtMs is number &&
+        data.expiresAtMs > 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Match Rules
+    // ===============================================================
+    match /test/connection {
+      allow get: if isAuthenticated();
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /private/info {
+        allow get: if isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidUserPrivateInfo(request.resource.data, userId) &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidUserPrivateInfo(request.resource.data, userId) &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name',
+            'phone',
+            'avatar',
+            'favouriteDishIds',
+            'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /addresses/{addressId} {
+        allow get: if isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidSavedAddress(request.resource.data, userId, addressId) &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidSavedAddress(request.resource.data, userId, addressId) &&
+          request.resource.data.id == resource.data.id &&
+          request.resource.data.userId == resource.data.userId &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'label',
+            'recipientName',
+            'phone',
+            'houseDetails',
+            'streetLocality',
+            'landmark',
+            'city',
+            'pinCode',
+            'formattedAddress',
+            'lat',
+            'lng',
+            'isDefault',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId);
+      }
+
+      match /orders/{orderId} {
+        allow get: if isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(userId) &&
+          isValidOrderRecord(request.resource.data, userId, orderId) &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          request.resource.data.id == resource.data.id &&
+          request.resource.data.userId == resource.data.userId &&
+          request.resource.data.createdAt == resource.data.createdAt &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.hiddenFromHistory is bool &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'hiddenFromHistory',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) &&
+          resource.data.userId == request.auth.uid &&
+          resource.data.expiresAtMs <= request.time.toMillis();
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

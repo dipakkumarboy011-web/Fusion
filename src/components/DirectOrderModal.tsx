@@ -13,10 +13,10 @@ import {
   Clock,
   Copy,
   Check,
-  Edit3,
   ShoppingBag,
   Banknote,
   CreditCard,
+  Edit3,
   ExternalLink,
 } from 'lucide-react';
 import type {
@@ -29,9 +29,7 @@ import type {
 import { IMG_CHEESE_NAAN } from '../data/initialData.ts';
 import {
   buildWhatsAppClickToChatUrl,
-  formatDisplayWhatsAppNumber,
   generateWhatsAppOrderMessage,
-  normalizeWhatsAppNumber,
   parseDeliveryMinutes,
 } from '../utils/ordering.ts';
 import { playOrderFeedbackTone } from '../utils/accessibilityAudio.ts';
@@ -76,10 +74,10 @@ interface DirectOrderModalProps {
   savedAddresses: SavedAddress[];
   selectedSavedAddress: SavedAddress | null;
   authToken?: string | null;
-  visitorId?: string;
+  visitorToken?: string | null;
   isRestaurantOpen?: boolean;
   closedNotice?: string;
-  onSaveWhatsappNumber?: (newNumber: string) => void;
+  onVisitorIdentityIssued?: (visitorId: string, visitorToken: string) => void;
   onSaveProfile: (profile: DirectCustomerProfile) => void;
   onOrderCreated: (order: OrderRecord) => void;
   onAddToCart?: (dish: Dish, quantity: number) => void;
@@ -106,10 +104,10 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
   savedAddresses,
   selectedSavedAddress,
   authToken,
-  visitorId,
+  visitorToken,
   isRestaurantOpen = true,
   closedNotice,
-  onSaveWhatsappNumber,
+  onVisitorIdentityIssued,
   onSaveProfile,
   onOrderCreated,
   onAddToCart,
@@ -232,42 +230,6 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
   );
   const [copiedMessage, setCopiedMessage] = useState(false);
 
-  const [savedAdminNumber, setSavedAdminNumber] = useState<string>(() => {
-    try {
-      const localNum =
-        localStorage.getItem('fusion_admin_whatsapp_number_v1') || '';
-      return normalizeWhatsAppNumber(localNum || whatsappNumber);
-    } catch {
-      return normalizeWhatsAppNumber(whatsappNumber);
-    }
-  });
-  const [adminNumberInput, setAdminNumberInput] = useState<string>(() => {
-    const norm = normalizeWhatsAppNumber(whatsappNumber);
-    if (norm.length === 12 && norm.startsWith('91')) {
-      return norm.slice(2);
-    }
-    return norm;
-  });
-  const [isEditingAdminNumber, setIsEditingAdminNumber] = useState<boolean>(
-    () => !normalizeWhatsAppNumber(whatsappNumber)
-  );
-  const [adminNumberError, setAdminNumberError] = useState<string | null>(null);
-  const [adminNumberSavedBanner, setAdminNumberSavedBanner] =
-    useState<boolean>(false);
-
-  useEffect(() => {
-    const incomingNorm = normalizeWhatsAppNumber(whatsappNumber);
-    if (incomingNorm) {
-      setSavedAdminNumber(incomingNorm);
-      setAdminNumberInput(
-        incomingNorm.length === 12 && incomingNorm.startsWith('91')
-          ? incomingNorm.slice(2)
-          : incomingNorm
-      );
-      setIsEditingAdminNumber(false);
-    }
-  }, [whatsappNumber]);
-
   // Sync when modal opens with a new dish
   useEffect(() => {
     if (isOpen && initialDish) {
@@ -287,29 +249,6 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
       );
       setGpsError(null);
       setGpsStatusMessage(null);
-      setAdminNumberError(null);
-
-      let currentSavedNum = normalizeWhatsAppNumber(whatsappNumber);
-      try {
-        const fromStorage =
-          localStorage.getItem('fusion_admin_whatsapp_number_v1') || '';
-        if (normalizeWhatsAppNumber(fromStorage)) {
-          currentSavedNum = normalizeWhatsAppNumber(fromStorage);
-        }
-      } catch {
-        // ignore
-      }
-      setSavedAdminNumber(currentSavedNum);
-      if (currentSavedNum) {
-        setAdminNumberInput(
-          currentSavedNum.length === 12 && currentSavedNum.startsWith('91')
-            ? currentSavedNum.slice(2)
-            : currentSavedNum
-        );
-        setIsEditingAdminNumber(false);
-      } else {
-        setIsEditingAdminNumber(true);
-      }
 
       const bestName =
         savedProfile.name ||
@@ -393,47 +332,14 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
     orderDate: submittedOrder?.order.createdAt,
   });
 
-  const effectiveAdminNumber =
-    normalizeWhatsAppNumber(adminNumberInput) ||
-    savedAdminNumber ||
-    normalizeWhatsAppNumber(whatsappNumber);
+  const effectiveAdminNumber = whatsappNumber;
 
-  const liveWhatsAppClickUrl = buildWhatsAppClickToChatUrl(
-    effectiveAdminNumber,
-    submittedOrder?.whatsappMessage || previewWhatsAppMessage
-  );
-
-  const persistAdminWhatsappNumber = async (rawNum: string): Promise<string> => {
-    const normalized = normalizeWhatsAppNumber(rawNum);
-    if (!normalized) {
-      setAdminNumberError(
-        'Please enter a valid 10-digit WhatsApp number (e.g. 9876543210).'
-      );
-      return '';
-    }
-    setAdminNumberError(null);
-    setSavedAdminNumber(normalized);
-    setIsEditingAdminNumber(false);
-    setAdminNumberSavedBanner(true);
-    setTimeout(() => setAdminNumberSavedBanner(false), 3500);
-    try {
-      localStorage.setItem('fusion_admin_whatsapp_number_v1', normalized);
-    } catch {
-      // ignore
-    }
-    onSaveWhatsappNumber?.(normalized);
-    try {
-      await fetch('/api/settings/whatsapp-number', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ whatsappNumber: normalized }),
-      });
-    } catch {
-      // ignore network error; localStorage is already saved
-    }
-    playOrderFeedbackTone('add');
-    return normalized;
-  };
+  const liveWhatsAppClickUrl =
+    submittedOrder?.whatsappUrl ||
+    buildWhatsAppClickToChatUrl(
+      effectiveAdminNumber,
+      submittedOrder?.whatsappMessage || previewWhatsAppMessage
+    );
 
   // Direct Device GPS Detection (strictly independent from Admin restaurant location)
   const handleDetectGpsLocation = async () => {
@@ -554,9 +460,6 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
       return upiCreatedOrder;
     }
 
-    const targetAdminNumber =
-      savedAdminNumber || normalizeWhatsAppNumber(whatsappNumber) || '919664253541';
-
     setStep3Error(null);
     setIsSubmitting(true);
     playOrderFeedbackTone('success');
@@ -571,19 +474,18 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
       if (authToken) {
         headers.Authorization = `Bearer ${authToken}`;
       }
-      if (visitorId) {
-        headers['X-Visitor-Id'] = visitorId;
+      if (visitorToken) {
+        headers['X-Visitor-Token'] = visitorToken;
       }
 
       const res = await fetch('/api/orders', {
         method: 'POST',
         headers,
+        credentials: 'same-origin',
         body: JSON.stringify({
           customerName: cleanName,
           customerPhone: effectiveCustomerPhone,
           addressText: cleanAddr,
-          adminWhatsappNumber: targetAdminNumber,
-          visitorId,
           clientOrderKey: `${clientOrderKey}_${overridePaymentMethod}`,
           paymentMethod: overridePaymentMethod,
           items: allOrderItems.map((i) => ({
@@ -591,7 +493,6 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
             dishName: i.dish.name,
             isVeg: i.dish.isVeg,
             quantity: i.quantity,
-            unitPrice: i.dish.price,
             image: i.dish.image,
           })),
           specialInstructions: specialInstructions.trim(),
@@ -624,13 +525,19 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
         return null;
       }
 
+      if (data.visitorId && data.visitorToken) {
+        onVisitorIdentityIssued?.(data.visitorId, data.visitorToken);
+      }
+
       if (overridePaymentMethod === 'Cash on Delivery') {
         setSubmittedOrder({
           order: data.order,
-          whatsappUrl: buildWhatsAppClickToChatUrl(
-            targetAdminNumber,
-            data.whatsappMessage || previewWhatsAppMessage
-          ),
+          whatsappUrl:
+            data.whatsappUrl ||
+            buildWhatsAppClickToChatUrl(
+              whatsappNumber,
+              data.whatsappMessage || previewWhatsAppMessage
+            ),
           whatsappMessage: data.whatsappMessage || previewWhatsAppMessage,
         });
       } else {
@@ -797,20 +704,6 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
       return;
     }
 
-    let targetAdminNumber = savedAdminNumber;
-    if (normalizeWhatsAppNumber(adminNumberInput)) {
-      targetAdminNumber = await persistAdminWhatsappNumber(adminNumberInput);
-    }
-
-    if (!targetAdminNumber) {
-      e?.preventDefault();
-      setIsEditingAdminNumber(true);
-      setAdminNumberError(
-        'Please enter and save the 10-digit WhatsApp dispatch number above first.'
-      );
-      return;
-    }
-
     if (consentToSave) {
       onSaveProfile({
         name: cleanName,
@@ -937,104 +830,6 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
               step === 3 ? 'bg-[#FAF6F2]' : ''
             }`}
           >
-            {/* ==================== ADMIN WHATSAPP REDIRECT NUMBER SAVER BAR (Hidden on clean white Step 3) ==================== */}
-            {!submittedOrder && step !== 3 && (
-              <div className="rounded-2xl bg-[#1A241E] border border-[#25D366]/40 p-3.5 space-y-2.5">
-                {savedAdminNumber && !isEditingAdminNumber ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="w-7 h-7 rounded-full bg-[#25D366]/20 border border-[#25D366]/50 flex items-center justify-center text-[#25D366] shrink-0">
-                        <MessageSquare className="w-3.5 h-3.5 fill-current" />
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-[11px] text-emerald-300 font-bold uppercase tracking-wider">
-                          WhatsApp Dispatch Number
-                        </p>
-                        <p className="text-sm font-mono font-extrabold text-white truncate">
-                          {formatDisplayWhatsAppNumber(savedAdminNumber)}
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        playOrderFeedbackTone('tap');
-                        setIsEditingAdminNumber(true);
-                      }}
-                      className="px-3 py-1.5 rounded-xl bg-[#25D366]/20 hover:bg-[#25D366]/30 border border-[#25D366]/50 text-xs font-bold text-emerald-200 flex items-center gap-1 shrink-0 transition-colors"
-                    >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>Change Number</span>
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <label
-                        htmlFor="admin-redirect-whatsapp-input"
-                        className="text-xs sm:text-sm font-extrabold text-emerald-300 flex items-center gap-1.5"
-                      >
-                        <MessageSquare className="w-4 h-4 text-[#25D366] fill-current shrink-0" />
-                        <span>Set WhatsApp Dispatch Number</span>
-                      </label>
-                      {savedAdminNumber && (
-                        <button
-                          type="button"
-                          onClick={() => setIsEditingAdminNumber(false)}
-                          className="text-[11px] text-[#C4B29F] hover:text-white underline"
-                        >
-                          Cancel
-                        </button>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-[#D6C5B5] leading-snug">
-                      Enter the 10-digit WhatsApp number to receive automated order details:
-                    </p>
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                      <div className="flex-1 flex items-center rounded-xl bg-[#0F1712] border border-[#25D366]/50 px-3 py-2.5">
-                        <span className="text-sm font-mono font-bold text-emerald-400 pr-2 border-r border-emerald-500/30 mr-2 select-none">
-                          +91
-                        </span>
-                        <input
-                          id="admin-redirect-whatsapp-input"
-                          type="tel"
-                          inputMode="numeric"
-                          value={adminNumberInput}
-                          onChange={(e) => {
-                            setAdminNumberInput(e.target.value);
-                            if (adminNumberError) setAdminNumberError(null);
-                          }}
-                          placeholder="10-digit WhatsApp number (e.g. 9876543210)"
-                          className="w-full bg-transparent text-sm sm:text-base font-mono font-bold text-white placeholder-[#7D9485] focus:outline-none"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void persistAdminWhatsappNumber(adminNumberInput)}
-                        className="px-4 py-2.5 rounded-xl bg-[#25D366] hover:bg-[#2BE070] text-[#071A0E] font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shrink-0 shadow-md"
-                      >
-                        <Check className="w-4 h-4 stroke-[2.5]" />
-                        <span>Save Number</span>
-                      </button>
-                    </div>
-                    {adminNumberError && (
-                      <p className="text-xs font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 rounded-xl px-3 py-2">
-                        {adminNumberError}
-                      </p>
-                    )}
-                  </div>
-                )}
-                {adminNumberSavedBanner && (
-                  <p className="text-xs font-bold text-emerald-300 flex items-center gap-1 pt-0.5">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>
-                      Number saved! Orders will redirect to{' '}
-                      {formatDisplayWhatsAppNumber(savedAdminNumber)}.
-                    </span>
-                  </p>
-                )}
-              </div>
-            )}
 
             {/* ==================== STEP 1: SELECT DISH ==================== */}
             {step === 1 && (

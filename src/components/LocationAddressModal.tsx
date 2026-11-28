@@ -70,12 +70,15 @@ interface LocationAddressModalProps {
   onClose: () => void;
   mapsApiKey: string;
   user: CustomerUser | null;
+  authToken?: string | null;
+  visitorToken?: string | null;
   savedAddresses: SavedAddress[];
   selectedAddress: SavedAddress | null;
   cartSubtotal?: number;
   deliveryDistanceConfig?: DeliveryDistanceRulesConfig;
   onSelectAddress: (address: SavedAddress) => void;
   onAddressesUpdated: (addresses: SavedAddress[]) => void;
+  onVisitorIdentityIssued?: (visitorId: string, visitorToken: string) => void;
   onRequestLogin: () => void;
 }
 
@@ -326,11 +329,14 @@ export const LocationAddressModal: React.FC<LocationAddressModalProps> = ({
   onClose,
   mapsApiKey,
   user,
+  authToken,
+  visitorToken,
   savedAddresses,
   selectedAddress,
   cartSubtotal = 0,
   onSelectAddress,
   onAddressesUpdated,
+  onVisitorIdentityIssued,
 }) => {
   // Never display or hydrate the private Admin restaurant address (H85J+MF6) as a customer address
   const cleanSavedAddresses = savedAddresses.filter(
@@ -569,7 +575,14 @@ export const LocationAddressModal: React.FC<LocationAddressModalProps> = ({
 
   const handleDeleteAddress = async (id: string) => {
     try {
-      const res = await fetch(`/api/addresses/${id}`, { method: 'DELETE' });
+      const headers: Record<string, string> = {};
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      if (visitorToken) headers['X-Visitor-Token'] = visitorToken;
+      const res = await fetch(`/api/addresses/${id}`, {
+        method: 'DELETE',
+        headers,
+        credentials: 'same-origin',
+      });
       if (res.ok) {
         const data = await res.json();
         onAddressesUpdated(data.addresses || []);
@@ -612,9 +625,16 @@ export const LocationAddressModal: React.FC<LocationAddressModalProps> = ({
         ? `/api/addresses/${editingId}`
         : '/api/addresses';
       const method = editingId ? 'PUT' : 'POST';
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (authToken) headers.Authorization = `Bearer ${authToken}`;
+      if (visitorToken) headers['X-Visitor-Token'] = visitorToken;
+
       const res = await fetch(endpoint, {
         method,
-        headers: { 'Content-Type': 'application/json' },
+        headers,
+        credentials: 'same-origin',
         body: JSON.stringify({
           label,
           recipientName: recipientName.trim(),
@@ -635,6 +655,9 @@ export const LocationAddressModal: React.FC<LocationAddressModalProps> = ({
         setFormErrors(data.details || { general: data.error });
         setSaving(false);
         return;
+      }
+      if (data.visitorId && data.visitorToken) {
+        onVisitorIdentityIssued?.(data.visitorId, data.visitorToken);
       }
       onAddressesUpdated(data.addresses || []);
       onSelectAddress(data.address);

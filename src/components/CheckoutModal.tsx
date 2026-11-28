@@ -28,7 +28,6 @@ import {
   calculateCartTotals,
   formatCustomizationSummary,
   generateWhatsAppOrderMessage,
-  normalizeWhatsAppNumber,
 } from '../utils/ordering.ts';
 import {
   MAX_GPS_DETECTION_SECONDS,
@@ -58,19 +57,19 @@ interface CheckoutModalProps {
   mapsApiKey?: string;
   user: CustomerUser | null;
   authToken?: string | null;
-  visitorId?: string;
+  visitorToken?: string | null;
   selectedAddress: SavedAddress | null;
   savedAddresses: SavedAddress[];
   defaultCustomerName?: string;
   defaultAddressText?: string;
   isRestaurantOpen?: boolean;
   closedNotice?: string;
+  onVisitorIdentityIssued?: (visitorId: string, visitorToken: string) => void;
   onOpenAuth: () => void;
   onOpenAddressModal: () => void;
   onSelectAddress: (addr: SavedAddress) => void;
   onBackToCart: () => void;
   onOrderCreated: (order: OrderRecord) => void;
-  onSaveWhatsappNumber?: (newNumber: string) => void;
 }
 
 export const CheckoutModal: React.FC<CheckoutModalProps> = ({
@@ -81,13 +80,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   mapsApiKey = '',
   user,
   authToken,
-  visitorId,
+  visitorToken,
   selectedAddress,
   savedAddresses,
   defaultCustomerName = '',
   defaultAddressText = '',
   isRestaurantOpen = true,
   closedNotice,
+  onVisitorIdentityIssued,
   onSelectAddress,
   onBackToCart,
   onOrderCreated,
@@ -187,16 +187,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   );
   const [copiedMessage, setCopiedMessage] = useState(false);
 
-  const [savedAdminNumber, setSavedAdminNumber] = useState<string>(() => {
-    try {
-      const localNum =
-        localStorage.getItem('fusion_admin_whatsapp_number_v1') || '';
-      return normalizeWhatsAppNumber(localNum || settings.whatsappNumber);
-    } catch {
-      return normalizeWhatsAppNumber(settings.whatsappNumber);
-    }
-  });
-
   useEffect(() => {
     if (!detectingGps) {
       setGpsSecondsLeft(MAX_GPS_DETECTION_SECONDS);
@@ -251,11 +241,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           return cleanDefaultAddressText || '';
         });
       }
-
-      const incomingNorm = normalizeWhatsAppNumber(settings.whatsappNumber);
-      if (incomingNorm) {
-        setSavedAdminNumber(incomingNorm);
-      }
     }
   }, [
     isOpen,
@@ -264,7 +249,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     user,
     defaultCustomerName,
     cleanDefaultAddressText,
-    settings.whatsappNumber,
   ]);
 
   if (!isOpen) return null;
@@ -290,8 +274,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   ).trim();
   const effectiveAddress = customerDeliveryAddress.trim();
 
-  const effectiveAdminNumber =
-    savedAdminNumber || normalizeWhatsAppNumber(settings.whatsappNumber);
+  const effectiveAdminNumber = settings.whatsappNumber;
 
   const isDeliveryEligible =
     Boolean(deliveryCheck?.eligible) && !checkingDelivery;
@@ -512,9 +495,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return null;
     }
 
-    const targetAdminNumber =
-      effectiveAdminNumber || normalizeWhatsAppNumber(settings.whatsappNumber);
-
     setSubmitting(true);
     try {
       const headers: Record<string, string> = {
@@ -523,17 +503,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       if (authToken) {
         headers.Authorization = `Bearer ${authToken}`;
       }
-      if (visitorId) {
-        headers['X-Visitor-Id'] = visitorId;
+      if (visitorToken) {
+        headers['X-Visitor-Token'] = visitorToken;
       }
       const res = await fetch('/api/orders', {
         method: 'POST',
         headers,
+        credentials: 'same-origin',
         body: JSON.stringify({
           customerName: effectiveName,
           customerPhone: effectivePhone,
-          adminWhatsappNumber: targetAdminNumber,
-          visitorId,
           clientOrderKey: `${clientOrderKey}_${overridePaymentMethod}`,
           addressId: validInitialSelectedAddress?.id,
           addressText: effectiveAddress,
@@ -560,7 +539,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             dishName: item.dish.name,
             isVeg: item.dish.isVeg,
             quantity: item.quantity,
-            unitPrice: item.unitPrice,
+            portion: item.customization.portion,
+            extraCheese: Boolean(item.customization.extraCheese),
+            selectedAddonIds: item.customization.selectedAddons.map((a) => a.id),
+            spiceLevel: item.customization.spiceLevel,
             image: item.dish.image,
             customizationSummary: formatCustomizationSummary(item.customization),
           })),
@@ -581,6 +563,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           });
         }
         return null;
+      }
+
+      if (data.visitorId && data.visitorToken) {
+        onVisitorIdentityIssued?.(data.visitorId, data.visitorToken);
       }
 
       const savedOrder: OrderRecord = data.order;
@@ -656,10 +642,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         orderDate: createdOrder?.createdAt,
       });
 
-  const codWhatsappUrl = buildWhatsAppClickToChatUrl(
-    effectiveAdminNumber,
-    codWhatsappMessage
-  );
+  const codWhatsappUrl =
+    createdOrder?.whatsappUrl ||
+    buildWhatsAppClickToChatUrl(effectiveAdminNumber, codWhatsappMessage);
 
   const isOnlinePaymentSelected =
     paymentMethod === 'Online Payment (UPI)' ||

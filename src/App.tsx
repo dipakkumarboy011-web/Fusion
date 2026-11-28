@@ -49,11 +49,9 @@ import {
   calculateItemUnitPrice,
   computeCustomerOrderStats,
   formatCustomizationSummary,
-  formatDisplayWhatsAppNumber,
   getCartItemKey,
   getNextHeroSlideIndex,
   getUserStorageScopeKey,
-  normalizeWhatsAppNumber,
   pruneExpired24HourOrders,
   validateDishAddToCartSelection,
 } from './utils/ordering.ts';
@@ -76,6 +74,17 @@ import {
   getRestaurantOperatingStatus,
   parseSimulatedIstClockOffsetMs,
 } from './utils/restaurantHours.ts';
+import {
+  firebaseAuth,
+  signOutFromFirebase,
+  subscribeToFirebaseAuth,
+  subscribeToUserFirestoreData,
+  syncUserProfileToFirestore,
+  saveAddressToFirestore,
+  deleteAddressFromFirestore,
+  saveOrderToFirestore,
+  markOrderHiddenInFirestore,
+} from './lib/firebase.ts';
 
 // Lazy-load secondary views & heavy map modal for faster initial bundle load
 const OrderTrackingView = React.lazy(() =>
@@ -88,18 +97,13 @@ const CustomerAccountView = React.lazy(() =>
     default: m.CustomerAccountView,
   }))
 );
-const AdminDashboardView = React.lazy(() =>
-  import('./components/AdminDashboardView.tsx').then((m) => ({
-    default: m.AdminDashboardView,
-  }))
-);
 const LocationAddressModal = React.lazy(() =>
   import('./components/LocationAddressModal.tsx').then((m) => ({
     default: m.LocationAddressModal,
   }))
 );
 
-type ActiveView = 'home' | 'restaurants' | 'menu' | 'track' | 'account' | 'admin';
+type ActiveView = 'home' | 'restaurants' | 'menu' | 'track' | 'account';
 type PolicyModalType = 'about' | 'contact' | 'privacy' | 'terms' | 'refund' | null;
 
 const CART_STORAGE_KEY = 'fusion_cart_items_v1';
@@ -108,10 +112,8 @@ const FAV_REST_STORAGE_KEY = 'fusion_fav_restaurants_v1';
 const DIRECT_PROFILE_STORAGE_KEY = 'fusion_direct_customer_profile_v1';
 const LOCAL_ORDERS_STORAGE_KEY = 'fusion_order_history_v1';
 const DELETED_HISTORY_IDS_KEY = 'fusion_deleted_history_ids_v1';
-const AUTH_TOKEN_STORAGE_KEY = 'fusion_auth_token_v1';
 const VISITOR_ID_STORAGE_KEY = 'fusion_visitor_id_v1';
 const COOKIE_CONSENT_STORAGE_KEY = 'fusion_cookie_consent_v1';
-const LAST_ACTIVE_GMAIL_KEY = 'fusion_last_active_gmail_v1';
 
 function getOrInitBrowserVisitorId(): string {
   try {
@@ -121,7 +123,6 @@ function getOrInitBrowserVisitorId(): string {
     }
     const created = `vis_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     localStorage.setItem(VISITOR_ID_STORAGE_KEY, created);
-    document.cookie = `fusion_visitor_id=${encodeURIComponent(created)}; path=/; max-age=${90 * 24 * 60 * 60}; SameSite=Lax`;
     return created;
   } catch {
     return 'vis_local_fallback';
@@ -200,35 +201,13 @@ export default function App() {
   const [dishes, setDishes] = useState<Dish[]>(INITIAL_DISHES);
   const [reviews, setReviews] =
     useState<CustomerReview[]>(DEMO_CUSTOMER_REVIEWS);
-  const [settings, setSettings] = useState<FusionSettings>(() => {
-    try {
-      const localNum =
-        localStorage.getItem('fusion_admin_whatsapp_number_v1') || '';
-      const norm = normalizeWhatsAppNumber(localNum);
-      if (norm) {
-        return { ...INITIAL_SETTINGS, whatsappNumber: norm };
-      }
-    } catch {
-      // ignore
-    }
-    return INITIAL_SETTINGS;
-  });
-  const [homeWhatsappInput, setHomeWhatsappInput] = useState<string>(() => {
-    try {
-      const localNum =
-        localStorage.getItem('fusion_admin_whatsapp_number_v1') || '';
-      const norm = normalizeWhatsAppNumber(localNum);
-      return norm.length === 12 && norm.startsWith('91') ? norm.slice(2) : norm;
-    } catch {
-      return '';
-    }
-  });
-  const [editingHomeWhatsapp, setEditingHomeWhatsapp] = useState<boolean>(false);
+  const [settings, setSettings] = useState<FusionSettings>(INITIAL_SETTINGS);
 
-  // Per-Browser Visitor ID & Cookie Consent State
+  // Per-Browser Visitor ID, Signed Visitor Token & Cookie Consent State
   const [visitorId, setVisitorId] = useState<string>(() =>
     getOrInitBrowserVisitorId()
   );
+  const [visitorToken, setVisitorToken] = useState<string | null>(null);
   const [cookieAccepted, setCookieAccepted] = useState<boolean>(() => {
     try {
       return (
@@ -242,33 +221,10 @@ export default function App() {
   const [cookieBannerDismissed, setCookieBannerDismissed] =
     useState<boolean>(false);
 
-  // Auth Token & User State
-  const [authToken, setAuthToken] = useState<string | null>(() => {
-    try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const fromUrl = urlParams.get('auth_token');
-      if (fromUrl) {
-        localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, fromUrl);
-        window.history.replaceState({}, '', window.location.pathname);
-        return fromUrl;
-      }
-      return localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-    } catch {
-      return null;
-    }
-  });
-  const [user, setUser] = useState<CustomerUser | null>(() => {
-    try {
-      const token = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
-      const rawUser = localStorage.getItem('fusion_current_user_v1');
-      if (token && rawUser) {
-        return JSON.parse(rawUser) as CustomerUser;
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  });
+  // In-Memory Session Auth State (backed by HttpOnly server session cookies + Firebase Auth)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [user, setUser] = useState<CustomerUser | null>(null);
+  const [firebaseUid, setFirebaseUid] = useState<string | null>(null);
 
   // Compute strict storage scope key: every Gmail account (or unauthenticated visitorId) gets its own isolated storage!
   const initialScopeKey = getUserStorageScopeKey(user?.email, visitorId);
@@ -360,7 +316,6 @@ export default function App() {
 
   // OAuth & Maps Config
   const [googleOAuthConfigured, setGoogleOAuthConfigured] = useState(false);
-  const [adminEmailHint, setAdminEmailHint] = useState('biswasmurari63@gmail.com');
   const [callbackUrl, setCallbackUrl] = useState('');
   const [mapsApiKey, setMapsApiKey] = useState<string>(
     import.meta.env.VITE_GOOGLE_MAPS_API_KEY || ''
@@ -428,18 +383,6 @@ export default function App() {
   ) => {
     const targetVisitor = nextVisitorId || visitorId;
     const targetScope = getUserStorageScopeKey(nextUser?.email, targetVisitor);
-
-    try {
-      if (nextUser) {
-        localStorage.setItem('fusion_current_user_v1', JSON.stringify(nextUser));
-        localStorage.setItem(LAST_ACTIVE_GMAIL_KEY, nextUser.email.toLowerCase());
-      } else {
-        localStorage.removeItem('fusion_current_user_v1');
-        localStorage.removeItem(LAST_ACTIVE_GMAIL_KEY);
-      }
-    } catch {
-      // ignore
-    }
 
     let nextDel: string[] = [];
     try {
@@ -681,7 +624,7 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', handleQuota);
   }, []);
 
-  // Accept Cookies handler (remembers visitor & Gmail session across visits)
+  // Accept Cookies handler (remembers visitor & session securely via HttpOnly cookies)
   const handleAcceptCookies = async () => {
     playOrderFeedbackTone('add');
     setCookieAccepted(true);
@@ -689,23 +632,31 @@ export default function App() {
     try {
       localStorage.setItem(COOKIE_CONSENT_STORAGE_KEY, 'accepted');
       document.cookie = `fusion_cookie_consent=accepted; path=/; max-age=${90 * 24 * 60 * 60}; SameSite=Lax`;
-      document.cookie = `fusion_visitor_id=${encodeURIComponent(visitorId)}; path=/; max-age=${90 * 24 * 60 * 60}; SameSite=Lax`;
     } catch {
       // ignore
     }
     try {
-      await fetch('/api/auth/cookie-consent', {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (visitorToken) {
+        headers['X-Visitor-Token'] = visitorToken;
+      }
+      const res = await fetch('/api/auth/cookie-consent', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Visitor-Id': visitorId,
-        },
-        body: JSON.stringify({ visitorId, accepted: true }),
+        headers,
+        credentials: 'same-origin',
+        body: JSON.stringify({ accepted: true }),
       });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.visitorId) setVisitorId(data.visitorId);
+        if (data.visitorToken) setVisitorToken(data.visitorToken);
+      }
     } catch {
       // ignore
     }
-    triggerToast('Cookies accepted! Your login & private history will be remembered.');
+    triggerToast('Cookies accepted! Your private orders & history will stay isolated to you.');
   };
 
   // Permanent deletion of an order from History ONLY (keeps the actual order active in kitchen/delivery)
@@ -717,18 +668,24 @@ export default function App() {
     setOrders((prev) => prev.filter((o) => o.id !== orderId));
 
     try {
-      const headers: Record<string, string> = {
-        'X-Visitor-Id': visitorId,
-      };
+      const headers: Record<string, string> = {};
+      if (visitorToken) {
+        headers['X-Visitor-Token'] = visitorToken;
+      }
       if (authToken) {
         headers.Authorization = `Bearer ${authToken}`;
       }
       await fetch(`/api/orders/${encodeURIComponent(orderId)}/history`, {
         method: 'DELETE',
         headers,
+        credentials: 'same-origin',
       });
     } catch {
       // ignore network error; local scoped deletion already applied
+    }
+    const activeFbUid = firebaseAuth.currentUser?.uid || firebaseUid;
+    if (activeFbUid) {
+      void markOrderHiddenInFirestore(activeFbUid, orderId).catch(() => {});
     }
     triggerToast(
       `Order #${orderId} permanently deleted from History (active order remains safe)`
@@ -740,19 +697,18 @@ export default function App() {
     try {
       const activeToken =
         tokenOverride !== undefined ? tokenOverride : authToken;
-      const headers: Record<string, string> = {
-        'X-Visitor-Id': visitorId,
-      };
+      const headers: Record<string, string> = {};
+      if (visitorToken) {
+        headers['X-Visitor-Token'] = visitorToken;
+      }
       if (activeToken) {
         headers.Authorization = `Bearer ${activeToken}`;
       }
-      const queryParams = new URLSearchParams();
-      if (visitorId) {
-        queryParams.set('visitorId', visitorId);
-      }
-      const qs = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
-      const res = await fetch(`/api/bootstrap${qs}`, { headers });
+      const res = await fetch('/api/bootstrap', {
+        headers,
+        credentials: 'same-origin',
+      });
       if (!res.ok) return;
       const data = await res.json();
       if (
@@ -770,6 +726,9 @@ export default function App() {
           // ignore
         }
       }
+      if (data.visitorToken && typeof data.visitorToken === 'string') {
+        setVisitorToken(data.visitorToken);
+      }
       if (data.cookieConsentAccepted) {
         setCookieAccepted(true);
       }
@@ -777,36 +736,7 @@ export default function App() {
       if (data.dishes) setDishes(data.dishes);
       if (data.reviews) setReviews(data.reviews);
       if (data.settings) {
-        const serverNum = normalizeWhatsAppNumber(data.settings.whatsappNumber);
-        let localNum = '';
-        try {
-          localNum = normalizeWhatsAppNumber(
-            localStorage.getItem('fusion_admin_whatsapp_number_v1') || ''
-          );
-        } catch {
-          // ignore
-        }
-        const finalWhatsappNumber =
-          serverNum || localNum || data.settings.whatsappNumber;
-        setSettings({
-          ...data.settings,
-          whatsappNumber: finalWhatsappNumber,
-        });
-        if (finalWhatsappNumber && finalWhatsappNumber !== 'YOUR_PRIVATE_NUMBER') {
-          const tenDigit =
-            finalWhatsappNumber.length === 12 &&
-            finalWhatsappNumber.startsWith('91')
-              ? finalWhatsappNumber.slice(2)
-              : finalWhatsappNumber;
-          setHomeWhatsappInput(tenDigit);
-        }
-        if (!serverNum && localNum) {
-          void fetch('/api/settings/whatsapp-number', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ whatsappNumber: localNum }),
-          });
-        }
+        setSettings(data.settings);
       }
       applyUserScope(
         data.user || null,
@@ -816,9 +746,6 @@ export default function App() {
       );
       if (data.authConfig) {
         setGoogleOAuthConfigured(Boolean(data.authConfig.googleOAuthConfigured));
-        if (data.authConfig.adminEmailHint) {
-          setAdminEmailHint(data.authConfig.adminEmailHint);
-        }
         if (data.authConfig.callbackUrl) {
           setCallbackUrl(data.authConfig.callbackUrl);
         }
@@ -833,19 +760,78 @@ export default function App() {
 
   useEffect(() => {
     void loadBootstrap();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Listen for OAuth popup postMessage success
+  // Subscribe to Firebase Auth & Customer Firestore Collections (isolated per uid, 72h auto-expiry)
+  useEffect(() => {
+    let unsubFirestore: (() => void) | null = null;
+    const unsubAuth = subscribeToFirebaseAuth((fbUser) => {
+      if (unsubFirestore) {
+        unsubFirestore();
+        unsubFirestore = null;
+      }
+      if (!fbUser || !fbUser.email || !fbUser.emailVerified) {
+        setFirebaseUid(null);
+        return;
+      }
+      setFirebaseUid(fbUser.uid);
+      void syncUserProfileToFirestore(fbUser).catch(() => {});
+      unsubFirestore = subscribeToUserFirestoreData(fbUser.uid, {
+        onProfile: (profile) => {
+          setUser((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              name: profile.name || prev.name,
+              phone: profile.phone || prev.phone,
+              avatar: profile.avatar || prev.avatar,
+              favouriteDishIds:
+                profile.favouriteDishIds.length > 0
+                  ? profile.favouriteDishIds
+                  : prev.favouriteDishIds,
+            };
+          });
+        },
+        onAddresses: (fsAddresses) => {
+          setSavedAddresses((prev) => {
+            if (fsAddresses.length === 0) return prev;
+            const map = new Map<string, SavedAddress>();
+            for (const a of prev) map.set(a.id, a);
+            for (const a of fsAddresses) map.set(a.id, a);
+            return Array.from(map.values());
+          });
+        },
+        onOrders: (fsOrders) => {
+          setOrders((prev) => {
+            const map = new Map<string, OrderRecord>();
+            for (const o of prev) map.set(o.id, o);
+            for (const o of fsOrders) map.set(o.id, o);
+            return pruneExpired24HourOrders(
+              Array.from(map.values()),
+              Date.now(),
+              deletedHistoryIds
+            );
+          });
+        },
+      });
+    });
+
+    return () => {
+      if (unsubFirestore) unsubFirestore();
+      unsubAuth();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Listen for OAuth popup postMessage success (strictly same-origin)
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        const receivedToken = event.data?.token || null;
+        const receivedToken =
+          typeof event.data?.token === 'string' ? event.data.token : null;
         if (receivedToken) {
-          try {
-            localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, receivedToken);
-          } catch {
-            // ignore
-          }
           setAuthToken(receivedToken);
         }
         void loadBootstrap(receivedToken);
@@ -855,6 +841,7 @@ export default function App() {
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Open Direct Order Modal from any food/product image
@@ -981,6 +968,7 @@ export default function App() {
     try {
       await fetch('/api/auth/profile', {
         method: 'PUT',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
@@ -989,6 +977,11 @@ export default function App() {
       });
     } catch {
       // ignore
+    }
+    if (firebaseAuth.currentUser) {
+      void syncUserProfileToFirestore(firebaseAuth.currentUser, {
+        favouriteDishIds: nextFavs,
+      }).catch(() => {});
     }
   };
 
@@ -1014,15 +1007,22 @@ export default function App() {
         dishes.find((d) => d.id === item.dishId) ||
         dishes.find((d) => d.name === item.dishName) ||
         dishes[0];
+      const availableAddons = dish.customizationConfig?.availableAddons || [];
+      const selectedAddons = Array.isArray(item.selectedAddonIds)
+        ? availableAddons.filter((a) => item.selectedAddonIds!.includes(a.id))
+        : [];
+      const customization: CustomizationSelection = {
+        portion: item.portion,
+        extraCheese: Boolean(item.extraCheese),
+        selectedAddons,
+        specialInstructions: item.customizationSummary,
+      };
       return {
         cartItemId: `reorder_${item.dishId}_${Date.now()}_${Math.random()}`,
         dish,
         quantity: item.quantity,
-        unitPrice: item.unitPrice || dish.price,
-        customization: {
-          selectedAddons: [],
-          specialInstructions: item.customizationSummary,
-        },
+        unitPrice: calculateItemUnitPrice(dish, customization),
+        customization,
       };
     });
     setCartItems(newItems);
@@ -1051,18 +1051,14 @@ export default function App() {
     try {
       await fetch('/api/auth/logout', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: authToken ? { Authorization: `Bearer ${authToken}` } : {},
       });
     } catch {
       // ignore
     }
-    try {
-      localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
-      localStorage.removeItem('fusion_current_user_v1');
-      localStorage.removeItem(LAST_ACTIVE_GMAIL_KEY);
-    } catch {
-      // ignore
-    }
+    await signOutFromFirebase();
+    setFirebaseUid(null);
     setAuthToken(null);
     applyUserScope(null, [], [], visitorId);
     setActiveView('home');
@@ -1289,9 +1285,6 @@ export default function App() {
                 { id: 'menu', label: 'Menu' },
                 { id: 'track', label: 'Track Order' },
                 { id: 'account', label: `My Orders (${orders.length})` },
-                ...(user?.role === 'admin'
-                  ? [{ id: 'admin', label: 'Admin' }]
-                  : []),
               ] as { id: ActiveView; label: string }[]
             ).map((navItem) => {
               const isActive = activeView === navItem.id;
@@ -1303,8 +1296,6 @@ export default function App() {
                   className={`relative py-1.5 whitespace-nowrap shrink-0 transition-colors ${
                     isActive
                       ? 'text-[#F26522] font-semibold'
-                      : navItem.id === 'admin'
-                      ? 'text-amber-400 hover:text-amber-300'
                       : 'hover:text-white'
                   }`}
                 >
@@ -1507,18 +1498,6 @@ export default function App() {
               >
                 Track Live Order
               </button>
-              {user?.role === 'admin' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveView('admin');
-                    setMobileNavOpen(false);
-                  }}
-                  className="p-3 rounded-xl bg-[#F26522]/20 border border-[#F26522] text-left text-[#F26522] col-span-2"
-                >
-                  Open Kitchen Admin Dashboard
-                </button>
-              )}
             </div>
           </div>
         )}
@@ -1537,12 +1516,15 @@ export default function App() {
             <OrderTrackingView
               activeOrder={activeTrackingOrder}
               recentOrders={orders}
+              authToken={authToken}
+              visitorToken={visitorToken}
               onSelectOrder={(ord) => setActiveTrackingOrder(ord)}
               onBackHome={() => setActiveView('home')}
             />
           ) : activeView === 'account' ? (
             <CustomerAccountView
               user={user}
+              authToken={authToken}
               savedProfile={savedDirectProfile}
               addresses={savedAddresses}
               orders={orders}
@@ -1561,18 +1543,8 @@ export default function App() {
               }}
               onQuickAddDish={(d) => handleAddToCart(d, 1)}
               onToggleFavourite={handleToggleDishFavourite}
-              onOpenAdmin={() => setActiveView('admin')}
               onOpenLogin={() => setAuthModalOpen(true)}
               onLogout={handleLogout}
-              onBackHome={() => setActiveView('home')}
-            />
-          ) : activeView === 'admin' ? (
-            <AdminDashboardView
-              user={user}
-              mapsApiKey={mapsApiKey}
-              onDishesUpdated={(nextDishes) => setDishes(nextDishes)}
-              onSettingsUpdated={(nextSettings) => setSettings(nextSettings)}
-              onOrdersUpdated={() => void loadBootstrap()}
               onBackHome={() => setActiveView('home')}
             />
           ) : (
@@ -2810,92 +2782,6 @@ export default function App() {
               <MessageSquare className="w-3.5 h-3.5" />
               <span>WhatsApp Customer Care</span>
             </a>
-
-            {/* Compact WhatsApp Dispatch Number Setting */}
-            <div className="pt-2">
-              {normalizeWhatsAppNumber(settings.whatsappNumber) &&
-              !editingHomeWhatsapp ? (
-                <div className="rounded-xl bg-[#140E0B] border border-[#2C1E17] p-2.5 space-y-1">
-                  <span className="text-[10px] text-[#8A7566] uppercase tracking-wider block">
-                    Dispatch WhatsApp
-                  </span>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-bold text-white">
-                      {formatDisplayWhatsAppNumber(settings.whatsappNumber)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setEditingHomeWhatsapp(true)}
-                      className="text-[11px] text-[#F26522] hover:underline font-semibold"
-                    >
-                      Change
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="rounded-xl bg-[#140E0B] border border-[#2C1E17] p-2.5 space-y-1.5">
-                  <label
-                    htmlFor="footer-whatsapp-input"
-                    className="text-[10px] text-[#C8B6A6] block"
-                  >
-                    Set 10-Digit Dispatch WhatsApp:
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      id="footer-whatsapp-input"
-                      type="tel"
-                      inputMode="numeric"
-                      value={homeWhatsappInput}
-                      onChange={(e) => setHomeWhatsappInput(e.target.value)}
-                      placeholder="9876543210"
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0D0907] border border-[#33241C] text-xs font-mono text-white focus:outline-none focus:border-[#F26522]"
-                    />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const norm = normalizeWhatsAppNumber(homeWhatsappInput);
-                        if (!norm) {
-                          triggerToast(
-                            'Please enter a valid 10-digit WhatsApp number'
-                          );
-                          return;
-                        }
-                        try {
-                          localStorage.setItem(
-                            'fusion_admin_whatsapp_number_v1',
-                            norm
-                          );
-                        } catch {
-                          // ignore
-                        }
-                        setSettings((prev) => ({
-                          ...prev,
-                          whatsappNumber: norm,
-                        }));
-                        setEditingHomeWhatsapp(false);
-                        triggerToast(
-                          `WhatsApp Dispatch Number Saved: ${formatDisplayWhatsAppNumber(
-                            norm
-                          )}`
-                        );
-                        try {
-                          await fetch('/api/settings/whatsapp-number', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ whatsappNumber: norm }),
-                          });
-                        } catch {
-                          // ignore
-                        }
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg bg-[#25D366] text-[#071A0E] font-bold text-xs shrink-0"
-                    >
-                      Save
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
           </div>
 
           {/* Newsletter */}
@@ -2965,16 +2851,12 @@ export default function App() {
         savedAddresses={savedAddresses}
         selectedSavedAddress={selectedAddress}
         authToken={authToken}
-        visitorId={visitorId}
+        visitorToken={visitorToken}
         isRestaurantOpen={isRestaurantOpen}
         closedNotice={restaurantStatus.bannerSubtext}
-        onSaveWhatsappNumber={(newNum) => {
-          setSettings((prev) => ({ ...prev, whatsappNumber: newNum }));
-          triggerToast(
-            `WhatsApp Dispatch Number saved: ${formatDisplayWhatsAppNumber(
-              newNum
-            )}`
-          );
+        onVisitorIdentityIssued={(vid, vtok) => {
+          setVisitorId(vid);
+          setVisitorToken(vtok);
         }}
         onSaveProfile={(profile) => {
           setSavedDirectProfile(profile);
@@ -2990,6 +2872,10 @@ export default function App() {
           setActiveTrackingOrder(newOrder);
           if (newOrder.address) {
             setSelectedAddress(newOrder.address);
+          }
+          const activeFbUid = firebaseAuth.currentUser?.uid || firebaseUid;
+          if (activeFbUid) {
+            void saveOrderToFirestore(activeFbUid, newOrder).catch(() => {});
           }
         }}
         onAddToCart={(dish, qty) => {
@@ -3055,9 +2941,8 @@ export default function App() {
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         googleOAuthConfigured={googleOAuthConfigured}
-        adminEmailHint={adminEmailHint}
         callbackUrl={callbackUrl}
-        visitorId={visitorId}
+        visitorToken={visitorToken}
         cookieAccepted={cookieAccepted}
         onAcceptCookies={() => void handleAcceptCookies()}
         onAuthSuccess={({
@@ -3065,11 +2950,13 @@ export default function App() {
           token,
           addresses,
           orders: userOrders,
+          firebaseUid: fbUid,
         }) => {
           if (token) setAuthToken(token);
+          if (fbUid) setFirebaseUid(fbUid);
           applyUserScope(authedUser, userOrders, addresses, visitorId);
           triggerToast(
-            `Signed in as ${authedUser.email} — Private store active!`
+            `Signed in as ${authedUser.email} — Private account active!`
           );
         }}
       />
@@ -3081,10 +2968,16 @@ export default function App() {
             onClose={() => setLocationModalOpen(false)}
             mapsApiKey={mapsApiKey}
             user={user}
+            authToken={authToken}
+            visitorToken={visitorToken}
             savedAddresses={savedAddresses}
             selectedAddress={selectedAddress}
             cartSubtotal={cartTotals.subtotal}
             deliveryDistanceConfig={settings.deliveryDistanceConfig}
+            onVisitorIdentityIssued={(vid, vtok) => {
+              setVisitorId(vid);
+              setVisitorToken(vtok);
+            }}
             onSelectAddress={(addr) => {
               setSelectedAddress(addr);
               setSavedDirectProfile((prev) => ({
@@ -3094,9 +2987,27 @@ export default function App() {
                 lat: addr.lat,
                 lng: addr.lng,
               }));
+              const activeFbUid = firebaseAuth.currentUser?.uid || firebaseUid;
+              if (activeFbUid) {
+                void saveAddressToFirestore(activeFbUid, addr).catch(() => {});
+              }
               triggerToast('Delivery location saved');
             }}
-            onAddressesUpdated={(list) => setSavedAddresses(list)}
+            onAddressesUpdated={(list) => {
+              const activeFbUid = firebaseAuth.currentUser?.uid || firebaseUid;
+              if (activeFbUid) {
+                const nextIds = new Set(list.map((a) => a.id));
+                for (const prevAddr of savedAddresses) {
+                  if (!nextIds.has(prevAddr.id)) {
+                    void deleteAddressFromFirestore(activeFbUid, prevAddr.id).catch(() => {});
+                  }
+                }
+                for (const nextAddr of list) {
+                  void saveAddressToFirestore(activeFbUid, nextAddr).catch(() => {});
+                }
+              }
+              setSavedAddresses(list);
+            }}
             onRequestLogin={() => {
               setLocationModalOpen(false);
               setAuthModalOpen(true);
@@ -3113,27 +3024,23 @@ export default function App() {
         mapsApiKey={mapsApiKey}
         user={user}
         authToken={authToken}
-        visitorId={visitorId}
+        visitorToken={visitorToken}
         selectedAddress={selectedAddress}
         savedAddresses={savedAddresses}
         defaultCustomerName={savedDirectProfile.name}
         defaultAddressText={savedDirectProfile.addressText}
         isRestaurantOpen={isRestaurantOpen}
         closedNotice={restaurantStatus.bannerSubtext}
+        onVisitorIdentityIssued={(vid, vtok) => {
+          setVisitorId(vid);
+          setVisitorToken(vtok);
+        }}
         onOpenAuth={() => setAuthModalOpen(true)}
         onOpenAddressModal={() => setLocationModalOpen(true)}
         onSelectAddress={(addr) => setSelectedAddress(addr)}
         onBackToCart={() => {
           setCheckoutModalOpen(false);
           setCartDrawerOpen(true);
-        }}
-        onSaveWhatsappNumber={(newNum) => {
-          setSettings((prev) => ({ ...prev, whatsappNumber: newNum }));
-          triggerToast(
-            `WhatsApp Dispatch Number saved: ${formatDisplayWhatsAppNumber(
-              newNum
-            )}`
-          );
         }}
         onOrderCreated={(newOrder) => {
           setOrders((prev) =>
@@ -3145,6 +3052,10 @@ export default function App() {
           );
           setActiveTrackingOrder(newOrder);
           setCartItems([]);
+          const activeFbUid = firebaseAuth.currentUser?.uid || firebaseUid;
+          if (activeFbUid) {
+            void saveOrderToFirestore(activeFbUid, newOrder).catch(() => {});
+          }
         }}
       />
 

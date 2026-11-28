@@ -19,6 +19,8 @@ import { FoodImage } from './FoodImage.tsx';
 interface OrderTrackingViewProps {
   activeOrder: OrderRecord | null;
   recentOrders: OrderRecord[];
+  authToken?: string | null;
+  visitorToken?: string | null;
   onSelectOrder: (order: OrderRecord) => void;
   onBackHome: () => void;
 }
@@ -26,6 +28,8 @@ interface OrderTrackingViewProps {
 export const OrderTrackingView: React.FC<OrderTrackingViewProps> = ({
   activeOrder,
   recentOrders,
+  authToken,
+  visitorToken,
   onSelectOrder,
   onBackHome,
 }) => {
@@ -38,8 +42,19 @@ export const OrderTrackingView: React.FC<OrderTrackingViewProps> = ({
     setRefreshing(true);
     setLookupError(null);
     try {
+      const headers: Record<string, string> = {};
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+      if (visitorToken) {
+        headers['X-Visitor-Token'] = visitorToken;
+      }
       const res = await fetch(
-        `/api/orders/${encodeURIComponent(idToFetch.trim().replace(/^#/, ''))}`
+        `/api/orders/${encodeURIComponent(idToFetch.trim().replace(/^#/, ''))}`,
+        {
+          headers,
+          credentials: 'same-origin',
+        }
       );
       const data = await res.json();
       if (!res.ok) {

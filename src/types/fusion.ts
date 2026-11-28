@@ -120,6 +120,16 @@ export interface SavedAddress {
   lat: number;
   lng: number;
   isDefault: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type UserRole = 'customer' | 'admin' | 'owner';
+
+export interface StaffPermissions {
+  canManageOrders: boolean;
+  canVerifyPayments: boolean;
+  canManageMenu: boolean;
 }
 
 export interface CustomerUser {
@@ -128,10 +138,13 @@ export interface CustomerUser {
   email: string;
   phone: string;
   avatar: string;
-  role: 'customer' | 'admin';
-  authProvider: 'google' | 'google_workspace_session';
+  role: UserRole;
+  permissions?: StaffPermissions;
+  authProvider: 'google' | 'google_workspace_session' | 'staff_password' | 'owner_password';
   favouriteDishIds: string[];
   createdAt: string;
+  lastActiveAt?: string;
+  disabled?: boolean;
 }
 
 export type OrderStage =
@@ -160,6 +173,7 @@ export interface AdminDeliveryOrigin {
   addressLabel: string;
   plusCode?: string;
   updatedAt: string;
+  updatedBy?: string;
   isConfigured?: boolean;
 }
 
@@ -189,6 +203,9 @@ export interface OrderRecord {
     lineTotal: number;
     image: string;
     customizationSummary: string;
+    portion?: DishPortion;
+    extraCheese?: boolean;
+    selectedAddonIds?: string[];
   }[];
   address: SavedAddress;
   specialInstructions: string;
@@ -216,6 +233,45 @@ export interface OrderRecord {
     timestamp: string;
     note: string;
   }[];
+}
+
+export interface AccountingOrderSummary {
+  orderId: string;
+  createdAt: string;
+  archivedAt: string;
+  subtotal: number;
+  deliveryFee: number;
+  tax: number;
+  discount: number;
+  total: number;
+  paymentMethod: PaymentMethodType;
+  paymentStatus: 'Pending Collection' | 'Paid Verified';
+  paymentVerificationStatus?: PaymentVerificationStatus;
+  stage: OrderStage;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actorId: string;
+  actorEmail: string;
+  actorRole: UserRole | 'system' | 'cron' | 'anonymous';
+  action: string;
+  targetType: 'auth' | 'order' | 'payment' | 'settings' | 'location' | 'menu' | 'staff' | 'retention' | 'security';
+  targetId?: string;
+  outcome: 'success' | 'denied';
+  details: string;
+}
+
+export interface RetentionCleanupReport {
+  ranAt: string;
+  retentionHours: number;
+  deletedOrdersCount: number;
+  archivedAccountingCount: number;
+  preservedActiveOrdersCount: number;
+  deletedAddressesCount: number;
+  deletedCustomersCount: number;
+  prunedSessionsCount: number;
 }
 
 export interface FusionSettings {

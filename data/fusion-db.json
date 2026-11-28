@@ -1,9 +1,44 @@
 {
   "menuVersion": "fusion-full-menu-v2",
-  "users": [],
-  "sessions": [],
+  "users": [
+    {
+      "id": "usr_9bc3cc0e",
+      "name": "Rahul Sharma",
+      "email": "rahul.sharma@gmail.com",
+      "phone": "",
+      "avatar": "",
+      "role": "customer",
+      "authProvider": "google_workspace_session",
+      "favouriteDishIds": [],
+      "createdAt": "2026-11-28T03:22:48.044Z",
+      "lastActiveAt": "2026-11-28T03:22:48.044Z"
+    }
+  ],
+  "sessions": [
+    {
+      "token": "fsn1.eyJ1aWQiOiJ1c3JfOWJjM2NjMGUiLCJlbWFpbCI6InJhaHVsLnNoYXJtYUBnbWFpbC5jb20iLCJuYW1lIjoiUmFodWwgU2hhcm1hIiwicm9sZSI6ImN1c3RvbWVyIiwiZXBvY2giOjEsImV4cCI6MTgwMjMxNjE2ODA0NCwianRpIjoiYjQ3ZTc1NjNjMjRjMDhkOTc0NjU1NTVjIn0.Z0vNcpmLSa4yGINT2THYT9Cki0O8d1LFCaDkwfieZpM",
+      "userId": "usr_9bc3cc0e",
+      "createdAt": "2026-11-28T03:22:48.044Z",
+      "expiresAt": 1802316168044
+    }
+  ],
+  "revokedTokens": [],
+  "userTokenEpochs": {},
+  "staffCredentials": {},
   "addresses": [],
   "orders": [],
+  "accountingSummaries": [],
+  "auditLogs": [],
+  "lastRetentionRun": {
+    "ranAt": "2026-11-28T03:21:07.070Z",
+    "retentionHours": 72,
+    "deletedOrdersCount": 0,
+    "archivedAccountingCount": 0,
+    "preservedActiveOrdersCount": 0,
+    "deletedAddressesCount": 0,
+    "deletedCustomersCount": 0,
+    "prunedSessionsCount": 0
+  },
   "dishes": [
     {
       "id": "veg-chowmein",
@@ -4583,7 +4618,8 @@
     "lat": 26.5591625,
     "lng": 84.3311406,
     "addressLabel": "Fusion Restaurant — H85J+MF6, Kuchaikote, Bihar 841501, India",
-    "updatedAt": "2026-11-27T14:16:53.826Z",
+    "updatedAt": "2026-11-28T03:21:00.700Z",
+    "updatedBy": "system",
     "isConfigured": true
   }
 }
